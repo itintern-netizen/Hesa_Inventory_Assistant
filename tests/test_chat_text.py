@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "app"))
-from llm import validate  # noqa: E402
+from extraction import validate  # noqa: E402
 import matcher  # noqa: E402
 from text import normalize, quantity_before_unit  # noqa: E402
 
@@ -92,7 +92,7 @@ def test_nothing_matches():
 
 
 def test_message_reading_keeps_words_the_model_dropped():
-    from llm import message_product
+    from extraction import message_product
     m = "2 pieces Santoor Soap Rs.150 (Free Colgate Toothpaste Worth Rs.10)"
     assert message_product(m, 2) == "santoor soap rs 150 free colgate toothpaste worth rs 10"
     assert message_product("nihar shanti oil 10rs 200 pcs", 200) == "nihar shanti oil 10 rs"
