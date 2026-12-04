@@ -111,7 +111,7 @@ Azure SQL note: `schema.sql` uses `CREATE DATABASE` and `USE`, which need adjust
 - Lots holding only loose pieces are left out of quotes for now.
 - Snapshot date 2026-12-04 is unconfirmed. Do not change loaded data without asking.
 - The app connects with a restricted SQL login that can only execute procedures. Its password is in `.env`. The app never uses `sa`.
-- Warehouse coordinates come from the India Post pincode directory (data.gov.in) and are marked approximate.
+- Warehouse coordinates are approximate and unverified: 55 from a manual map search (`map_search_approx`, `data/Warehouse_lat_long_pincode.xlsx`) and 4 from the India Post pincode directory (`pincode_approx`). Loaded by `db/load_warehouse_coords.py`; each row's `coord_note` says where it came from.
 
 ## Assumptions to confirm
 - Delivery goes to the officer's home warehouse.
@@ -123,6 +123,13 @@ Azure SQL note: `schema.sql` uses `CREATE DATABASE` and `USE`, which need adjust
 - Real delivery rates, and whether weight changes them.
 - Officer names, phones and home warehouses.
 - Approval threshold.
+- Verify all 59 warehouse coordinates before go-live. `db/import_verified_coords.py` imports checked values as `geocoded`.
+- The map search file says some points are town-centre estimates "from general knowledge" but does not mark which. Identify them.
+- TG-Wanaparthy (55): the map search point is 90 km from pincode 509120's India Post point. Confirm the location or the pincode.
+- OD-Bhubaneswar-Khordha (43) and OD-Puri (47) share one point and plot number 747/1170 Paragon. Confirm whether they are the same site.
+- MP-Dewas (34): the map search point (22.67, 76.74) was 78 km from pincode 455001, so the India Post estimate is used. Confirm the real location.
+- Hyderabad ECOM (22), KA-Gulbarga (27) and OD-Nayagarh (46) are missing from the map search file. 22 uses the India Post ECIL S.O. point; 27 and 46 use pincode estimates (27 spreads 19.7 km; 46 rests on one post office).
+- The India Post directory has placeholder coordinates (for example latitude 15.5934 across Vadodara district). `db/geo_pincodes.py` flags them; do not load its estimates unreviewed.
 - Languages: Telugu, Hindi, English, others.
 - Phone call or app. Caller ID needs a telephony call.
 - Whether inter-state supply is allowed (accounts team).
