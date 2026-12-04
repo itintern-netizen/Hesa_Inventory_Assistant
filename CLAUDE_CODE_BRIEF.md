@@ -111,6 +111,10 @@ Azure SQL note: `schema.sql` uses `CREATE DATABASE` and `USE`, which need adjust
 - Lots holding only loose pieces are left out of quotes for now.
 - Snapshot date 2026-12-04 is unconfirmed. Do not change loaded data without asking.
 - The app connects with a restricted SQL login that can only execute procedures. Its password is in `.env`. The app never uses `sa`.
+- Sellable stock = lot on hand - reserved - hold - expired/damaged, in whole units, never below 0. Hold and expired/damaged are in pieces: with a pack size they become full units rounded up; with pack size 0 they are subtracted as units. Cautious temporary rule.
+- Quotes use only the latest snapshot date. Selling price per unit is the floor rounded up to the paisa, or a higher current `dbo.price`. Delivery is rounded up to the whole rupee.
+- An unpriced warehouse (home included) is skipped and the next priced one is used. `needs_manual_price` only when no warehouse with the full quantity can be priced. One qualifying warehouse gives one option.
+- `unmet_demand` is recorded only when total sellable stock across all warehouses is short, with the quantity short.
 - Warehouse coordinates are approximate and unverified: 55 from a manual map search (`map_search_approx`, `data/Warehouse_lat_long_pincode.xlsx`) and 4 from the India Post pincode directory (`pincode_approx`). Loaded by `db/load_warehouse_coords.py`; each row's `coord_note` says where it came from.
 
 ## Assumptions to confirm
@@ -120,7 +124,7 @@ Azure SQL note: `schema.sql` uses `CREATE DATABASE` and `USE`, which need adjust
 - Text chat is built before voice.
 
 ## Open items
-- Real delivery rates, and whether weight changes them.
+- Real delivery rates. The real rate must account for load size or weight; the TEST rate charges per km only.
 - Officer names, phones and home warehouses.
 - Approval threshold.
 - Verify all 59 warehouse coordinates before go-live. `db/import_verified_coords.py` imports checked values as `geocoded`.
@@ -136,3 +140,5 @@ Azure SQL note: `schema.sql` uses `CREATE DATABASE` and `USE`, which need adjust
 - When unapproved reservations are released.
 - Product aliases officers actually say.
 - Received dates for aged stock.
+- Hold and expired/damaged stock: is the report's Available already net of them? Check on 2026-12-04: of 285 rows with hold or expired/damaged above 0, Available value = Issued - Outward on all 285 and Available qty = Issued - Outward on 231 (81%); only 21 fit "Available already excludes hold and expired". So Available looks gross of them, and quotes subtract them (cautious temporary rule, see Decisions). Under that rule 27 rows have nothing sellable. Confirm with the report owner.
+- Quoting assumes one lot per warehouse, product, unit and pack (true today). Step 3 must revisit this before lots are split, for example by received date.
