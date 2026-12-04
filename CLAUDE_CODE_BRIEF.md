@@ -84,6 +84,11 @@ Gemini Live for voice, FastAPI with one `ask_inventory` tool, LangGraph agents, 
 
 Recommendation: write stock search, split and reservation as plain functions and SQL, not LLM agents.
 
+### Models (decided)
+- Use a local open-source LLM for the agent steps.
+- The LLM and the embeddings model each sit behind an OpenAI-compatible interface (base URL, model name, API key), read from config or environment.
+- No model names in code. Swapping a model is a config change only.
+
 Azure SQL note: `schema.sql` uses `CREATE DATABASE` and `USE`, which need adjusting for deployment.
 
 ## Build order
@@ -100,6 +105,13 @@ Azure SQL note: `schema.sql` uses `CREATE DATABASE` and `USE`, which need adjust
 | 9 | Manager approval, then A2A | Large orders wait for approval |
 | 10 | Azure deployment | Runs outside the laptop |
 | 11 | Aged-stock and demand jobs | Only after received dates and order history exist |
+
+## Decisions
+- Floor price: when `pcs_per_unit = 0`, use `available_value / available_qty` (ignore loose pieces).
+- Lots holding only loose pieces are left out of quotes for now.
+- Snapshot date 2026-12-04 is unconfirmed. Do not change loaded data without asking.
+- The app connects with a restricted SQL login that can only execute procedures. Its password is in `.env`. The app never uses `sa`.
+- Warehouse coordinates come from the India Post pincode directory (data.gov.in) and are marked approximate.
 
 ## Assumptions to confirm
 - Delivery goes to the officer's home warehouse.
