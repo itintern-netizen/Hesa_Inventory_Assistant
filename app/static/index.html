@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Warehouse stock chat</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header>
+    <h1>Warehouse stock chat</h1>
+    <span id="who"></span>
+    <button id="logout" type="button" hidden>Sign out</button>
+  </header>
+
+  <main>
+    <form id="login" hidden autocomplete="off">
+      <h2>Sign in</h2>
+      <label>Phone number <input id="phone" type="tel" inputmode="tel" maxlength="20" required></label>
+      <label>PIN <input id="pin" type="password" inputmode="numeric" maxlength="8" required></label>
+      <button type="submit">Sign in</button>
+      <p id="login-msg" role="alert"></p>
+    </form>
+
+    <section id="chat" hidden>
+      <div id="log" aria-live="polite"></div>
+      <div id="choices"></div>
+      <form id="send" autocomplete="off">
+        <input id="msg" type="text" maxlength="500" placeholder="e.g. 5 boxes of Santoor soap 43 gm" required>
+        <button type="submit">Send</button>
+      </form>
+      <p class="note">Prices and stock come from the stock report. Distances are approximate.
+        Delivery charges are not set yet. This app does not reserve or order anything.</p>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>
