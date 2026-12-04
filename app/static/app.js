@@ -46,6 +46,10 @@ async function send(text) {
   $("msg").disabled = true;
   try {
     const { status, data } = await post("/api/chat", { message: text });
+    if (data.resolved) {
+      const r = data.resolved;
+      add("resolved", `Resolved: ${r.product} · SKU ${r.sku} · ${r.pack} · quantity ${r.qty}`);
+    }
     add("bot", data.reply);
     showChoices(data.choices);
     if (status === 401) location.reload();

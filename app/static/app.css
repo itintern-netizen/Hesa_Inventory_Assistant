@@ -18,3 +18,4 @@ form#send { display: flex; gap: .5rem; }
 form#send input { flex: 1; }
 .note { font-size: .8rem; color: #5b6475; }
 #login-msg { color: #b00020; min-height: 1.2em; margin: 0; }
+.msg.resolved { align-self: flex-start; background: #e6f4ea; border: 1px solid #9ccc9f; font-size: .9rem; }
