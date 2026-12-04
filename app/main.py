@@ -11,7 +11,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 import config
-from llm import Extractor
+from agents.product_resolver import ProductResolver, pack_label
+from models import make_chat_model
 from repo import Repo
 from service import ChatService
 
@@ -34,7 +35,10 @@ class ChatIn(BaseModel):
 
 
 def create_app(service=None):
-    svc = service or ChatService(Repo(), Extractor(config.load()))
+    if service is None:
+        repo = Repo()
+        service = ChatService(repo, ProductResolver(repo, make_chat_model(json_output=True)))
+    svc = service
     sessions = {}
     # Local-only app: no tracing, metrics or log export. (FastAPI's built-in OpenTelemetry hook also
     # fails with the installed opentelemetry-api, so it stays off.)
@@ -99,7 +103,13 @@ def create_app(service=None):
             return JSONResponse({"reply": "Please sign in again.", "choices": []}, status_code=401)
         t0 = time.perf_counter()
         r = svc.handle(s, body.message)
-        return {"reply": r.text, "choices": r.choices, "seconds": round(time.perf_counter() - t0, 2)}
+        resolved = None
+        if r.resolved:
+            res = r.resolved
+            resolved = {"product": res["product"], "sku": res["sku_code"], "qty": res["qty"],
+                        "pack": pack_label(res["uom_code"], res["pcs_per_unit"])}
+        return {"reply": r.text, "choices": r.choices, "resolved": resolved,
+                "seconds": round(time.perf_counter() - t0, 2)}
 
     return app
 

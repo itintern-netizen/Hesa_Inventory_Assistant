@@ -18,6 +18,7 @@ class Repo:
         By default each call opens a new connection as the restricted app login."""
         self._factory = connection_factory or self._app_connection
         self._catalog, self._catalog_at = None, 0.0
+        self._index, self._index_at = None, 0.0
 
     @staticmethod
     @contextmanager
@@ -56,6 +57,13 @@ class Repo:
             self._catalog = self._sets("EXEC app.usp_product_catalog")[0]
             self._catalog_at = time.time()
         return self._catalog
+
+    def search_index(self):
+        """SKU, name and aliases of every product, cached for 10 minutes."""
+        if getattr(self, "_index", None) is None or time.time() - self._index_at > 600:
+            self._index = self._sets("EXEC app.usp_product_search_index")[0]
+            self._index_at = time.time()
+        return self._index
 
     def variants(self, product_id, sku, user_id):
         rows = self._sets("EXEC app.usp_product_variants %s, %s", (sku, user_id))[0]
