@@ -2,3 +2,5 @@ pandas
 openpyxl
 pymssql
 pytest
+fastapi==0.165.1
+uvicorn==0.55.0
