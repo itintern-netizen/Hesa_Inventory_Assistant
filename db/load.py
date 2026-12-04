@@ -1,8 +1,8 @@
 """Load the warehouse master and the stock report into the inventory database.
 
-Run from the project folder:
-  python3 load.py --date YYYY-MM-DD --dry-run
-  python3 load.py --date YYYY-MM-DD
+Run from any folder:
+  python3 db/load.py --date YYYY-MM-DD --dry-run
+  python3 db/load.py --date YYYY-MM-DD
 """
 import argparse
 import datetime as dt
@@ -10,8 +10,19 @@ import os
 import re
 import sys
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from pathlib import Path
 
 import pandas as pd
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA = ROOT / "data"
+
+# Never loaded: a test warehouse and two head-office reconciliation ledgers.
+EXCLUDED = {"tg-hyd-wh-test", "gj-ho stock reconciliation", "mp-ho stock reconciliation"}
+
+
+def excluded(name):
+    return " ".join(str(name).split()).lower() in EXCLUDED
 
 WAREHOUSE = {  # staging column: Excel header
     "name": "WareHouse Name", "address1": "Address1", "city": "City",
@@ -83,7 +94,7 @@ def clean_warehouses(records):
     out, seen = [], set()
     for r in records:
         w = {c: text(r[c]) or None for c in WAREHOUSE}
-        if not w["name"]:
+        if not w["name"] or excluded(w["name"]):
             continue
         if w["name"].lower() in seen:
             sys.exit(f"Duplicate warehouse in master: {w['name']}")
@@ -121,6 +132,9 @@ def clean_stock(records, warehouses):
             if not row[c]:
                 problems.append(f"blank {TEXT[c]}")
         row["uom_code"] = row["uom_code"].lower()
+        if excluded(row["warehouse"]):
+            bad.append({**r, "reason": "excluded warehouse"})
+            continue
         if row["warehouse"] and row["warehouse"].lower() not in known:
             problems.append("warehouse not in master")
 
@@ -205,16 +219,19 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--date", required=True, type=dt.date.fromisoformat,
                    help="date the stock figures belong to, YYYY-MM-DD")
-    p.add_argument("--stock", default="data/inventory_with_address.xlsx")
-    p.add_argument("--master", default="data/Warehouse (1).xlsx")
+    p.add_argument("--stock", type=Path, default=DATA / "inventory_with_address.xlsx")
+    p.add_argument("--master", type=Path, default=DATA / "Warehouse (1).xlsx")
     p.add_argument("--port", default=1436, type=int)
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
+    for f in (args.stock, args.master):
+        if not f.is_file():
+            sys.exit(f"File not found: {f}")
 
     warehouses = clean_warehouses(read(args.master, WAREHOUSE, "WareHouse Name"))
     rows, bad = clean_stock(read(args.stock, STOCK, "ProductID"), warehouses)
 
-    pd.DataFrame(bad).to_csv("rejects.csv", index=False, encoding="utf-8-sig")
+    pd.DataFrame(bad).to_csv(DATA / "rejects.csv", index=False, encoding="utf-8-sig")
     print(f"warehouses: {len(warehouses)}  stock rows ok: {len(rows)}  "
           f"rejected: {len(bad)}")
     if bad:
