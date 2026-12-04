@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.xlsx
+*.csv
+Cleaned/
+data/
+.claude/settings.local.json
+.claude/worktrees/
