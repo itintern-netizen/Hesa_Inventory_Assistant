@@ -63,3 +63,25 @@ def hash_pin(pin, salt=None, iterations=PIN_ITERATIONS):
 
 def verify_pin(pin, digest, salt, iterations):
     return hmac.compare_digest(hash_pin(pin, bytes(salt), iterations)[0], bytes(digest))
+
+
+def normalize_phone(text):
+    """Return an Indian mobile number in E.164 form (+91XXXXXXXXXX), or None if it is not one.
+
+    Accepts spaces, dashes, brackets, a leading 0, 91 or +91.
+    """
+    import re
+    digits = re.sub(r"[\s\-().]", "", str(text or ""))
+    if digits.startswith("+"):
+        digits = digits[1:]
+        if not digits.startswith("91"):
+            return None
+    if not digits.isdigit():
+        return None
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    elif len(digits) == 11 and digits.startswith("0"):
+        digits = digits[1:]
+    if len(digits) != 10:
+        return None
+    return "+91" + digits
