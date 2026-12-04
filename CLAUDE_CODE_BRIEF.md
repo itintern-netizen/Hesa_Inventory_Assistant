@@ -1,0 +1,119 @@
+# Warehouse voice ordering agent: build brief
+
+## How to work
+- Start by inspecting the repo and database, then give a plan. Wait for approval before writing code.
+- Say what you will do before each step.
+- Never invent data. Test values must be labelled TEST in the database and in every reply that uses them.
+- Never drop the `inventory` database or delete data files without asking.
+- Never commit `.env`, Excel or CSV files.
+
+## What we are building
+A voice-first inventory agent for Hesaathi field officers. An officer asks for stock in everyday language, gets final prices on the spot, and places an order. Managers approve large orders.
+
+## Current state
+Folder: `C:\Projects\Wearhouse_Ass` (WSL: `/mnt/c/Projects/Wearhouse_Ass`).
+
+| Item | Detail |
+|---|---|
+| Database | SQL Server 2022 in Docker, container `warehouse-sqlserver`, `localhost:1436`, database `inventory` |
+| Other containers | Ports 1433, 1434 and 1435 belong to other projects. Do not touch them |
+| Files | `docker-compose.yml`, `.env`, `requirements.txt`, `db/schema.sql`, `db/load.py`, `data/` |
+| Loaded and verified | 59 warehouses (all with addresses), 1,820 products, 5,063 stock rows, 2,281 stock lots |
+| Snapshot date used | 2026-12-04 (confirm this is the report's real date) |
+
+Check first:
+- `data/` may not hold both inputs (`inventory_with_address.xlsx`, `Warehouse (1).xlsx`). The folder was reorganised by hand.
+- `db/load.py` default paths may still point to the old locations.
+- `schema.sql` is for a new database only. Make further changes as separate migration scripts.
+
+### Data facts
+- Stock is held per warehouse, product, unit and pack size. `pcs_per_unit = 0` means no pack size given.
+- Loose pieces are stored separately from full units.
+- 45 rows have negative figures. They are kept in history only.
+- `Issued - Outward = Available` held on about 99.7% of packed rows, so "Issued" appears to mean stock received. Unconfirmed.
+- Excluded from the load: `TG-Hyd-WH-Test`, `GJ-HO Stock Reconciliation`, `MP-HO Stock Reconciliation`.
+
+## Call flow
+1. Identify the officer by phone number plus PIN. This gives the home warehouse.
+2. Confirm product, unit, pack size and quantity. Ask if more than one matches.
+3. If the home warehouse has the full quantity, quote it only, with no delivery charge.
+4. Otherwise find warehouses by distance from the home warehouse, ignoring state borders.
+5. Take the two nearest that hold the full quantity.
+6. For each, give product price, delivery charge and final total. Say the cheaper one first.
+7. Compare with the mandi rate (rules below).
+8. If no single warehouse has the full quantity, say so first, then offer a split order from the nearest warehouses. Show each delivery charge and one combined total.
+9. On confirmation, recheck stock and price, then reserve all parts in one transaction or none.
+10. Large orders wait for manager approval.
+11. If stock cannot be found, say so and record it in `unmet_demand`.
+
+## Price rules
+- The report value **includes GST and margin**.
+- Floor price per unit = `available_value / (available_qty + available_loose_pcs / pcs_per_unit)`, from the latest snapshot, for the same warehouse, product, unit and pack.
+- Never sell below the floor. Enforce this in SQL, not in the prompt.
+- Selling price is the floor unless a higher warehouse price exists in `dbo.price`.
+- Add no further GST or margin to the product price.
+- No usable value or quantity (zero, negative, or loose pieces with no pack size): do not quote. Flag for manual pricing.
+- Delivery is added on top and never covers a product price shortfall.
+- A quote is valid for 15 minutes.
+
+## Delivery charge (TEST values)
+- `base + per_km * distance_km`: TEST base Rs 500, TEST Rs 15 per km.
+- Distance: straight line between coordinates times a TEST road factor of 1.3.
+- Coordinates are not in the database. Estimate from pincode and mark them as approximate.
+- One charge per source warehouse. Keep rates in a table so they can change without code.
+
+## Mandi rates
+- Government sources only: data.gov.in (Agmarknet data), with agmarknet.gov.in for manual checking. No Serper or open web results.
+- API access is untested. Confirm which dataset offers an API before building on it.
+- A daily job stores rate, unit, market, district, state, date and source. No live fetch during a call.
+- Use the modal price from the market nearest the home warehouse.
+- Claim a saving only if the rate is from the same day, the product matches, the unit has been converted correctly (for example per quintal to a 50 kg bag), and our final total is lower.
+- Otherwise say nothing about mandi. Branded FMCG goods get no comparison.
+- A mandi rate never lowers our price below the floor.
+
+## Database additions needed
+- `app_user`: unique phone, `home_warehouse_id`, PIN stored as a hash.
+- `delivery_rate` table.
+- `quote` and quote line tables with expiry.
+- `mandi_rate`: add unit, district, state, source and fetched time.
+- Coordinate source flag on `warehouse`.
+- Stored procedures: search and quote, reserve, cancel, approve. The app writes only through procedures.
+
+## Architecture (from the design diagram)
+Gemini Live for voice, FastAPI with one `ask_inventory` tool, LangGraph agents, Qdrant for product and policy search, Redis for sessions, LangSmith traces, Key Vault, Azure Container Apps, Azure SQL, and an A2A manager agent for Gemini Enterprise. Background jobs: mandi rates, aged-stock rebalancing, demand planning.
+
+Recommendation: write stock search, split and reservation as plain functions and SQL, not LLM agents.
+
+Azure SQL note: `schema.sql` uses `CREATE DATABASE` and `USE`, which need adjusting for deployment.
+
+## Build order
+| Step | Build | Done when |
+|---|---|---|
+| 1 | Migrations, test officers, coordinates, TEST delivery rates | An officer phone resolves to a home warehouse |
+| 2 | Search and quote procedure | Tests pass: home stock, two nearest, floor price, unpriced row |
+| 3 | Split, reserve, cancel, approve | Two simultaneous orders cannot reserve the same stock |
+| 4 | FastAPI, text only | A full order works with no AI |
+| 5 | Product resolver with Qdrant | A list of spoken-style names finds the right SKUs |
+| 6 | LangGraph supervisor, text chat | A typed request becomes an order |
+| 7 | Mandi daily job | No savings claim without a matching same-day rate |
+| 8 | Gemini Live voice | The same order works by voice |
+| 9 | Manager approval, then A2A | Large orders wait for approval |
+| 10 | Azure deployment | Runs outside the laptop |
+| 11 | Aged-stock and demand jobs | Only after received dates and order history exist |
+
+## Assumptions to confirm
+- Delivery goes to the officer's home warehouse.
+- Orders are in full units only, no loose pieces.
+- Confirmed orders can be cancelled until dispatch.
+- Text chat is built before voice.
+
+## Open items
+- Real delivery rates, and whether weight changes them.
+- Officer names, phones and home warehouses.
+- Approval threshold.
+- Languages: Telugu, Hindi, English, others.
+- Phone call or app. Caller ID needs a telephony call.
+- Whether inter-state supply is allowed (accounts team).
+- When unapproved reservations are released.
+- Product aliases officers actually say.
+- Received dates for aged stock.
