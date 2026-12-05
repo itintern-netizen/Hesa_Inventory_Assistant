@@ -31,6 +31,12 @@ CREATE TABLE dbo.schema_migration (
 );"""
 
 
+
+def file_digest(path):
+    """SHA-256 of the file with Windows line endings (CRLF) read as LF, so a checkout that only
+    converts line endings is not mistaken for an edit. Recorded digests were taken from LF files."""
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
 def new_app_password():
     """SQL Server policy: 8+ characters from at least three classes. No quotes."""
     alphabet = string.ascii_letters + string.digits + "-_."
@@ -72,7 +78,7 @@ def main():
     applied = dict(cur.fetchall())
 
     for f in files:
-        digest = hashlib.sha256(f.read_bytes()).hexdigest()
+        digest = file_digest(f)
         if f.name in applied and applied[f.name] != digest:
             sys.exit(f"{f.name} was changed after it was applied. Write a new migration instead.")
         print(f"{'applied' if f.name in applied else 'pending'}  {f.name}")
@@ -100,7 +106,7 @@ def main():
                 pass
         conn.autocommit(False)
         cur.execute("INSERT dbo.schema_migration (name, sha256) VALUES (%s, %s)",
-                    (f.name, hashlib.sha256(f.read_bytes()).hexdigest()))
+                    (f.name, file_digest(f)))
         conn.commit()
     except Exception:
         conn.rollback()
