@@ -10,7 +10,9 @@ Books what the officer picks from the last quote, but only after an explicit yes
   "cancel my order" / "cancel order 12"         -> ask, then yes -> app.usp_order_cancel
 
 The officer's id comes from the session. Every number and name in a reply comes from the quote
-the Procurement agent returned or from the order procedures. Delivery charge: "not set".
+the Procurement agent returned or from the order procedures. Delivery (migration 020): the charge
+per supplying warehouse comes from the quote (home 0); the order stores it and shows the final
+delivered price. Older quotes and orders without it say "Delivery charge not set".
 """
 import datetime as dt
 import re
@@ -23,7 +25,7 @@ import pymssql
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 
-from agents.procurement import IST, UNIT_NAMES, money, plural, qty_text
+from agents.procurement import IST, UNIT_NAMES, delivered, delivered_text, money, plural, qty_text
 from agents.product_resolver import NO, ORDINALS, YES
 from text import NUMBER_WORDS, normalize
 
@@ -199,17 +201,24 @@ class Order:
             if not chosen:
                 return {"reply": self._reply(self._which(opts), choices=[f"book option {o['option_no']}" for o in opts])}
             where = "your home warehouse " + chosen["warehouse"] if chosen["is_home"] else chosen["warehouse"]
+            own = q.get("delivery_mode") == "own_rate"
+            dl = chosen.get("delivery_rs") if own else None
+            price = (f"{delivered_text(chosen['goods_total'], dl)} to your home warehouse {q.get('home_warehouse') or ''}.".replace(" .", ".") if own
+                     else f"goods total {money(chosen['goods_total'])}. Delivery charge not set.")
             text = (f"Please confirm: book {qty_text(q['qty'])} {plural(unit, q['qty'])} of {q['product']} "
-                    f"(SKU {q['sku_code']}) from {where} at {money(chosen['unit_price'])} per {unit}, goods total "
-                    f"{money(chosen['goods_total'])}. Delivery charge not set. {hold_text}\nReply yes to book, or no.")
+                    f"(SKU {q['sku_code']}) from {where} at {money(chosen['unit_price'])} per {unit}. "
+                    f"{price} {hold_text}\nReply yes to book, or no.")
             pending = {"kind": "book", "quote_id": q["quote_id"], "option_no": chosen["option_no"], "parts": None,
                        "request_key": str(uuid.uuid4())}
             card = {"type": "confirm", "action": "book", "quote_id": q["quote_id"], "order_type": "single",
                     "product": q["product"], "sku": q["sku_code"], "uom_code": q["uom_code"],
                     "pcs_per_unit": q["pcs_per_unit"], "qty": q["qty"], "goods_total": chosen["goods_total"],
+                    "delivery_rs": dl, "delivered_total": delivered(chosen["goods_total"], dl) if own else None,
+                    "deliver_to": q.get("home_warehouse"),
                     "hold_hours": hold, "expires_at": q["expires_at"],
                     "parts": [{"warehouse": chosen["warehouse"], "is_home": chosen["is_home"], "qty": q["qty"],
-                               "unit_price": chosen["unit_price"], "goods_total": chosen["goods_total"]}]}
+                               "unit_price": chosen["unit_price"], "goods_total": chosen["goods_total"],
+                               "delivery_rs": dl}]}
             return {"pending": pending, "reply": self._reply(text, choices=["Yes", "No"], card=card)}
         parts = q.get("split_parts") or []
         covered = sum(Decimal(p["qty"]) for p in parts)
@@ -217,12 +226,20 @@ class Order:
             if isinstance(pick, int) or pick == "home":
                 return {"reply": self._reply("No single warehouse has the full quantity, so only the split can be "
                                              "booked. Say \"book split\".", choices=["book split"])}
+            own = q.get("delivery_mode") == "own_rate"
             lines = [f"{p['part_no']}. {p['warehouse']}: {qty_text(p['qty'])} {plural(unit, p['qty'])} at "
-                     f"{money(p['unit_price'])} per {unit}, goods {money(p['goods_total'])}" for p in parts]
+                     f"{money(p['unit_price'])} per {unit}, "
+                     + (delivered_text(p["goods_total"], p.get("delivery_rs")) if own else f"goods {money(p['goods_total'])}")
+                     for p in parts]
             total = sum(Decimal(p["goods_total"]) for p in parts)
+            dsum = None
+            if own and all(p.get("delivery_rs") is not None for p in parts):
+                dsum = sum(Decimal(p["delivery_rs"]) for p in parts)
+            price = (f"All parts: {delivered_text(total, dsum)} to your home warehouse {q.get('home_warehouse') or ''}.".replace(" .", ".") if own
+                     else f"Combined goods total {money(total)}. Delivery charge not set.")
             text = (f"Please confirm: book {qty_text(q['qty'])} {plural(unit, q['qty'])} of {q['product']} "
                     f"(SKU {q['sku_code']}) as a split order (all parts or none):\n" + "\n".join(lines)
-                    + f"\nCombined goods total {money(total)}. Delivery charge not set. {hold_text} Every supplying "
+                    + f"\n{price} {hold_text} Every supplying "
                     "warehouse's manager must approve.\nReply yes to book, or no.")
             pending = {"kind": "book", "quote_id": q["quote_id"], "option_no": None,
                        "parts": [{"warehouse_id": p["warehouse_id"], "qty": float(p["qty"]),
@@ -231,9 +248,12 @@ class Order:
             card = {"type": "confirm", "action": "book", "quote_id": q["quote_id"], "order_type": "split",
                     "product": q["product"], "sku": q["sku_code"], "uom_code": q["uom_code"],
                     "pcs_per_unit": q["pcs_per_unit"], "qty": q["qty"], "goods_total": total,
+                    "delivery_rs": dsum, "delivered_total": delivered(total, dsum) if own else None,
+                    "deliver_to": q.get("home_warehouse"),
                     "hold_hours": hold, "expires_at": q["expires_at"],
                     "parts": [{"warehouse": p["warehouse"], "is_home": p["is_home"], "qty": p["qty"],
-                               "unit_price": p["unit_price"], "goods_total": p["goods_total"]} for p in parts]}
+                               "unit_price": p["unit_price"], "goods_total": p["goods_total"],
+                               "delivery_rs": p.get("delivery_rs") if own else None} for p in parts]}
             return {"pending": pending, "reply": self._reply(text, choices=["Yes", "No"], card=card)}
         return {"pending": None, "reply": self._reply("There is nothing in the last quote that can be booked "
                                                       "in full. Ask for another product or quantity.")}
@@ -284,8 +304,11 @@ class Order:
         approvers = ", ".join(f"{p['incharge_name'] or 'manager'} ({p['warehouse']})" for p in parts)
         head = (f"Order #{order_id} is already booked (proforma {h['invoice_no']}); nothing new was booked."
                 if again else f"Booked order #{order_id} (proforma {h['invoice_no']}).")
-        text = (f"{head} {qty_text(h['qty'])} {plural(unit, h['qty'])} of {h['product']}, goods total "
-                f"{money(h['goods_total'])}. Delivery charge not set.\nStatus: {STATUS_TEXT[h['status']]}.")
+        price = (f"{delivered_text(h['goods_total'], h['delivery_total'])} to {h['home_warehouse']}."
+                 if h.get("delivery_total") is not None
+                 else f"goods total {money(h['goods_total'])}. Delivery charge not set.")
+        text = (f"{head} {qty_text(h['qty'])} {plural(unit, h['qty'])} of {h['product']}, {price}"
+                f"\nStatus: {STATUS_TEXT[h['status']]}.")
         if h["status"] == "pending_approval":
             text += (f" Waiting for approval from {approvers}. Stock is held until "
                      f"{(h['hold_until'] + IST):%d %b %H:%M} IST; without approval by then it is released.")
@@ -300,14 +323,17 @@ class Order:
         return {"order_id": h["order_id"], "invoice_no": h["invoice_no"], "status": h["status"],
                 "status_text": STATUS_TEXT[h["status"]], "order_type": h["order_type"], "product": h["product"],
                 "sku": h["sku_code"], "uom_code": h["uom_code"], "pcs_per_unit": h["pcs_per_unit"], "qty": h["qty"],
-                "goods_total": h["goods_total"], "created_at": h["created_at"], "hold_until": h["hold_until"],
+                "goods_total": h["goods_total"], "delivery_total": h.get("delivery_total"),
+                "delivered_total": delivered(h["goods_total"], h.get("delivery_total")),
+                "created_at": h["created_at"], "hold_until": h["hold_until"],
                 "closed_reason": h["closed_reason"], "home_warehouse": h["home_warehouse"],
                 "can_cancel": h["status"] in CANCELLABLE and not any(
                     p["part_status"] in ("dispatched", "delivered") for p in parts),
                 "invoice_href": f"/invoice/{h['order_id']}",
                 "parts": [{"part_no": p["part_no"], "warehouse": p["warehouse"], "district": p["district"],
                            "state": p["state"], "qty": p["qty"], "unit_price": p["unit_price"],
-                           "line_total": p["line_total"], "decision": p["decision"], "part_status": p["part_status"],
+                           "line_total": p["line_total"], "delivery_rs": p.get("delivery_rs"),
+                           "decision": p["decision"], "part_status": p["part_status"],
                            "approver": p["incharge_name"], "reason": p["reason"]} for p in parts]}
 
     # ---- cancel
@@ -356,7 +382,9 @@ class Order:
                 return {"reply": self._error("order_not_found", f"I can't find order #{n} for you.")}
             unit = UNIT_NAMES.get(h["uom_code"], h["uom_code"])
             lines = [f"Order #{n} ({h['invoice_no']}): {qty_text(h['qty'])} {plural(unit, h['qty'])} of {h['product']}, "
-                     f"goods total {money(h['goods_total'])}. Status: {STATUS_TEXT[h['status']]}."]
+                     + (f"{delivered_text(h['goods_total'], h['delivery_total'])}." if h.get("delivery_total") is not None
+                        else f"goods total {money(h['goods_total'])}.")
+                     + f" Status: {STATUS_TEXT[h['status']]}."]
             if h["closed_reason"]:
                 lines.append(h["closed_reason"])
             for p in parts:
@@ -377,7 +405,10 @@ class Order:
         for o in orders:
             unit = UNIT_NAMES.get(o["uom_code"], o["uom_code"])
             lines.append(f"#{o['order_id']} ({o['invoice_no']}): {qty_text(o['qty'])} {plural(unit, o['qty'])} of "
-                         f"{o['product']}, {money(o['goods_total'])}, {STATUS_TEXT[o['status']]}.")
+                         f"{o['product']}, "
+                         + (f"{money(delivered(o['goods_total'], o['delivery_total']))} delivered"
+                            if o.get("delivery_total") is not None else money(o["goods_total"]))
+                         + f", {STATUS_TEXT[o['status']]}.")
         lines.append("Say \"order 12 status\" for one order's details.")
         return {"reply": self._reply("\n".join(lines), card={"type": "orders_link"})}
 
