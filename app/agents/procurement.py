@@ -8,8 +8,11 @@ the session. Output: the goods-only quote, written here from procedure results o
     app.usp_quote_goods). Home always counts.
   - No single warehouse has it: a split suggestion from the nearest warehouses within the same
     limits (app.usp_split_goods). Nothing is reserved.
-  - Delivery charge: "not set". Selling price never below the floor (SQL); the floor is never
-    returned to the app (repo.FORBIDDEN_COLUMNS) and never shown.
+  - Delivery (migration 020): per supplying warehouse, km x delivery_rate_per_km, at least
+    delivery_min_charge_rs, rounded up; home 0. Options are chosen and compared by the final
+    delivered price (goods + delivery). Goods prices never below the floor (SQL); the floor is never
+    returned to the app (repo.FORBIDDEN_COLUMNS) and never shown. Delivery never covers a goods
+    shortfall: it is added on top.
 """
 import datetime as dt
 import time
@@ -22,6 +25,20 @@ UNIT_NAMES = {"bx": "box", "bag": "bag", "gunny bag": "gunny bag", "pcs": "piece
               "jar": "jar", "bucket": "bucket", "kg": "kg", "unit": "unit"}
 GOODS_ONLY = "Goods price only, delivery not included."
 DELIVERY_NOT_SET = "Delivery charge not set."
+NOT_AVAILABLE = "not available"
+
+
+def delivered(goods, delivery):
+    """Final delivered price (goods + delivery), or None when the delivery charge is missing."""
+    return None if delivery is None else Decimal(goods) + Decimal(delivery)
+
+
+def delivered_text(goods, delivery):
+    """'Rs 441.20 delivered (goods Rs 176.20 + delivery Rs 265.00)'."""
+    total = delivered(goods, delivery)
+    if total is None:
+        return f"goods {money(goods)}, delivery charge {NOT_AVAILABLE}"
+    return f"{money(total)} delivered (goods {money(goods)} + delivery {money(delivery)})"
 
 
 def money(x):
@@ -43,6 +60,16 @@ def plural(unit, n):
     return unit if Decimal(n) == 1 or unit.endswith("s") else unit + "es" if unit.endswith("x") else unit + "s"
 
 
+def _versus_home_delivered(total, home_total):
+    """Final delivered price compared with home's. Never calls a warehouse a saving or better."""
+    if total is None or home_total is None:
+        return ""
+    diff = Decimal(total) - Decimal(home_total)
+    if diff == 0:
+        return "Same delivered price as home."
+    return f"{money(abs(diff))} {'more' if diff > 0 else 'less'} than home, delivered."
+
+
 def _versus_home(price, qty, ref_price, unit):
     """Difference from the home price, in rupees. Never calls a warehouse a saving or better."""
     per_unit = Decimal(price) - Decimal(ref_price)
@@ -58,7 +85,12 @@ def _place(l):
     return f"{l['warehouse']} ({l['district']}, {l['state']})"
 
 
-def _other_line(n, l, unit, ref_price, qty):
+def _other_line(n, l, unit, ref_price, qty, home_total=None):
+    if "delivery_rs" in l:                  # own delivery rate (migration 020): final delivered price
+        text = (f"{n}. {_place(l)}, about {Decimal(l['distance_km']):,.1f} km away (straight line, approximate "
+                f"location): {delivered_text(l['goods_total'], l['delivery_rs'])}; {money(l['unit_price'])} per {unit}.")
+        vs = _versus_home_delivered(delivered(l["goods_total"], l["delivery_rs"]), home_total)
+        return text + (" " + vs if vs else "")
     text = (f"{n}. {_place(l)}, about {Decimal(l['distance_km']):,.1f} km away (straight line, approximate "
             f"location): {money(l['unit_price'])} per {unit}, goods total {money(l['goods_total'])}.")
     if ref_price is not None:
@@ -69,7 +101,10 @@ def _other_line(n, l, unit, ref_price, qty):
 def _what(h):
     unit = UNIT_NAMES.get(h["uom_code"], h["uom_code"])
     qty = h["requested_qty"]
-    pack = f" ({pack_text(h['uom_code'], h['pcs_per_unit'])})" if Decimal(h["pcs_per_unit"]) > 0 else ""
+    pcs = Decimal(h["pcs_per_unit"])
+    pack = (f" ({pack_text(h['uom_code'], pcs)}, {qty_text(pcs * Decimal(qty))} pieces in all)"
+            if pcs > 0 and h["uom_code"] != "pcs" else
+            f" ({pack_text(h['uom_code'], pcs)})" if pcs > 0 else "")
     return unit, qty, f"{h['product']} (SKU {h['sku_code']}), {qty_text(qty)} {plural(unit, qty)}{pack}"
 
 
@@ -79,15 +114,22 @@ def format_split(h, split, lines):
     if not lines:
         return "No warehouse within the allowed area has priced stock of this to split from."
     covered = Decimal(split["covered_qty"])
-    out = [f"Suggested split from the nearest warehouses (suggestion only, nothing reserved; "
-           f"{GOODS_ONLY[:-1].lower()}):"]
+    own = "delivery_rs" in lines[0]
+    out = [f"Suggested split from the nearest warehouses (suggestion only, nothing reserved"
+           + ("):" if own else f"; {GOODS_ONLY[:-1].lower()}):")]
     for l in lines:
         where = (f"Home, {l['warehouse']}" if l["is_home"]
                  else f"{_place(l)}, about {Decimal(l['distance_km']):,.1f} km away")
+        price = (delivered_text(l["goods_total"], l["delivery_rs"]) if own else f"goods {money(l['goods_total'])}")
         out.append(f"{l['part_no']}. {where}: {qty_text(l['qty'])} {plural(unit, l['qty'])} at "
-                   f"{money(l['unit_price'])} per {unit}, goods {money(l['goods_total'])}.")
+                   f"{money(l['unit_price'])} per {unit}, {price}.")
     total = sum(Decimal(l["goods_total"]) for l in lines)
-    out.append(f"Combined: {qty_text(covered)} {plural(unit, covered)}, goods total {money(total)}. {DELIVERY_NOT_SET}")
+    if own:
+        dl = [l["delivery_rs"] for l in lines]
+        dsum = None if any(d is None for d in dl) else sum(Decimal(d) for d in dl)
+        out.append(f"Combined: {qty_text(covered)} {plural(unit, covered)}, {delivered_text(total, dsum)}.")
+    else:
+        out.append(f"Combined: {qty_text(covered)} {plural(unit, covered)}, goods total {money(total)}. {DELIVERY_NOT_SET}")
     if covered < Decimal(qty):
         out.append(f"That covers only {qty_text(covered)} of {qty_text(qty)} within the allowed area.")
     if Decimal(split["outside_policy_qty"]) > 0:
@@ -110,6 +152,8 @@ def format_quote(h, lines, split=None, split_lines=()):
         home_note = (f"Your home warehouse {home_name} has only {qty_text(ref_qty)} "
                      f"{plural(unit, ref_qty)}, at {money(ref_price)} per {unit} (home price, for reference).")
 
+    if status == "quoted" and lines and "delivery_rs" in lines[0]:
+        return _format_delivered(h, lines, unit, qty, what, until, home_note, ref_price)
     if status == "quoted" and lines and lines[0]["is_home"]:
         home, others = lines[0], lines[1:]
         out = [f"Price comparison for {what}. {GOODS_ONLY}",
@@ -141,13 +185,57 @@ def format_quote(h, lines, split=None, split_lines=()):
         return (f"Only warehouses outside your allowed area (enabled states and distance limit) hold the full "
                 f"quantity of {what}.{tail}{split_text}")
     if status == "unavailable":
-        return (f"Not enough stock for {what}. Sellable across all warehouses: "
-                f"{qty_text(h['total_sellable_qty'])}, short by {qty_text(h['short_qty'])}. "
-                f"I've recorded this as unmet demand.{tail}")
+        out = (f"Not enough stock for {what}. Sellable across all warehouses: "
+               f"{qty_text(h['total_sellable_qty'])}, short by {qty_text(h['short_qty'])}. "
+               f"I've recorded this as unmet demand.{tail}")
+        return out + format_available(h, split, split_lines)
+    return _other_status(h, status, what, tail)
+
+
+def format_available(h, split, lines):
+    """All warehouses together are short: where the stock is within policy, how much each, distance and
+    delivered price, and how to ask for what is there (a new quote; nothing is booked or reserved)."""
+    unit, _, _ = _what(h)
+    if split is None or not lines:
+        return "\nNo warehouse within your allowed area has priced stock of this."
+    own = "delivery_rs" in lines[0]
+    out = ["\nWhere the stock is (within your allowed area, nothing reserved):"]
+    for l in lines:
+        where = (f"Home, {l['warehouse']}" if l["is_home"]
+                 else f"{_place(l)}, about {Decimal(l['distance_km']):,.1f} km away")
+        price = (delivered_text(l["goods_total"], l["delivery_rs"]) if own else f"goods {money(l['goods_total'])}")
+        out.append(f"{l['part_no']}. {where}: {qty_text(l['qty'])} {plural(unit, l['qty'])}, {price}.")
+    covered = Decimal(split["covered_qty"])
+    out.append(f"Together {qty_text(covered)} {plural(unit, covered)}. To order what is available, say "
+               f"\"{qty_text(covered)} {plural(unit, covered)}\" for a new quote; nothing is booked until you say yes.")
+    return "\n".join(out)
+
+
+def _other_status(h, status, what, tail):
     if status == "needs_manual_price":
         return (f"A warehouse holds {what}, but its price can't be worked out from the stock report. "
                 f"It needs manual pricing, so I can't quote it now.{tail}")
     return "Sorry, I couldn't get a quote for that."
+
+
+def _format_delivered(h, lines, unit, qty, what, until, home_note, ref_price):
+    """Own delivery rate: every option with its final delivered price, cheapest delivered first
+    (the quote's option order). Home has no delivery charge."""
+    home = next((l for l in lines if l["is_home"]), None)
+    home_total = delivered(home["goods_total"], home["delivery_rs"]) if home else None
+    head = (f"Delivered prices for {what} (delivered to your home warehouse {h['home_warehouse']}):" if home
+            else f"You asked for {what}. {home_note}\nDelivered prices (to your home warehouse):")
+    out = [head]
+    for l in lines:
+        if l["is_home"]:
+            out.append(f"{l['option_no']}. Home, {l['warehouse']}: {delivered_text(l['goods_total'], l['delivery_rs'])}; "
+                       f"{money(l['unit_price'])} per {unit}. No delivery charge from home.")
+        else:
+            out.append(_other_line(l["option_no"], l, unit, ref_price, qty, home_total))
+    if home and len(lines) == 1:
+        out.append("No other warehouse has the full quantity to compare with (within the allowed states and distance).")
+    out.append(until)
+    return "\n".join(out)
 
 
 def booking_hint(res):
@@ -177,7 +265,9 @@ class Procurement:
         try:
             header, lines = self.repo.quote(user_id, r["product_id"], r["uom_code"], r["pcs_per_unit"], r["qty"])
             split = parts = None
-            if header["status"] in ("no_single_warehouse", "outside_policy"):
+            # Also when even all warehouses together are short ("unavailable"): the split suggestion then
+            # lists where the stock is (within policy) and how much; it can't be booked as it stands.
+            if header["status"] in ("no_single_warehouse", "outside_policy", "unavailable"):
                 split, parts = self.repo.split(user_id, r["product_id"], r["uom_code"], r["pcs_per_unit"], r["qty"])
         except pymssql.Error as e:
             code = e.args[0] if e.args else None
@@ -191,10 +281,16 @@ class Procurement:
                    policy_max_km=header.get("policy_max_km"), policy_states=header.get("policy_states"),
                    options=[{**{k: l[k] for k in ("option_no", "warehouse_id", "warehouse", "state", "is_home",
                                                   "unit_price", "goods_total", "distance_km")},
-                             "district": l.get("district")} for l in lines],
-                   split=split, split_parts=[{k: l[k] for k in ("part_no", "warehouse_id", "warehouse", "state",
-                                                                "is_home", "qty", "unit_price", "goods_total")}
+                             "district": l.get("district"),
+                             **({"delivery_rs": l["delivery_rs"], "delivered_total": l.get("delivered_total")}
+                                if "delivery_rs" in l else {})} for l in lines],
+                   split=split, split_parts=[{**{k: l[k] for k in ("part_no", "warehouse_id", "warehouse", "state",
+                                                                   "is_home", "qty", "unit_price", "goods_total")},
+                                              "distance_km": l.get("distance_km"), "district": l.get("district"),
+                                              **({"delivery_rs": l["delivery_rs"], "delivered_total": l.get("delivered_total")}
+                                                 if "delivery_rs" in l else {})}
                                              for l in parts or []],
+                   delivery_mode=header.get("delivery_mode"),
                    expires_at=header["expires_at"], product=header["product"], sku_code=header["sku_code"],
                    uom_code=header["uom_code"], pcs_per_unit=header["pcs_per_unit"], qty=header["requested_qty"],
                    home_warehouse=header.get("home_warehouse"), home_ref_unit_price=header.get("home_ref_unit_price"),
