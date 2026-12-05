@@ -17,6 +17,7 @@ type Props = {
   send: Send;
   change: (text: string) => void;
   refreshMessage: string | null; // the latest quote's request, for "Get a fresh quote"
+  inCall?: boolean; // a live call is on: bookings are confirmed by voice, so no Yes/No buttons for them
 };
 
 function useNow(active: boolean) {
@@ -34,7 +35,9 @@ function Validity({ expiresAt, onExpired }: { expiresAt: string | null; onExpire
   const now = useNow(Boolean(expiresAt) && Date.now() < end);
   const left = Math.max(0, Math.floor((end - now) / 1000));
   const expired = Boolean(expiresAt) && left === 0;
-  useEffect(() => onExpired?.(expired), [expired, onExpired]);
+  useEffect(() => {
+    onExpired?.(expired);
+  }, [expired, onExpired]);
   if (!expiresAt) return null;
   if (expired)
     return (
@@ -55,9 +58,51 @@ function Title({ children }: { children: React.ReactNode }) {
   return <h3 className="text-xs font-bold uppercase tracking-wide text-ink-muted">{children}</h3>;
 }
 
+// ---------------------------------------------------------------- prices
+
+const isSet = (x: string | null | undefined) => x !== null && x !== undefined;
+
+/** Goods and delivery in small text: "Goods ₹176.20 + delivery ₹265.00". */
+export function Breakdown({ goods, delivery, home }: { goods: string; delivery: string | null | undefined; home?: boolean }) {
+  return (
+    <span className="text-xs text-ink-muted tabular-nums">
+      Goods {money(goods)} +{" "}
+      {isSet(delivery) ? (Number(delivery) === 0 && home ? "no delivery charge (home)" : `delivery ${money(delivery)}`) : "delivery not available"}
+    </span>
+  );
+}
+
+/** The one final price: delivered (goods + delivery) when set; else the goods total with "not set". */
+function FinalPrice({ goods, delivery, delivered, set, big, home }: {
+  goods: string; delivery?: string | null; delivered?: string | null; set: boolean; big?: boolean; home?: boolean;
+}) {
+  if (!set)
+    return (
+      <span className="flex flex-col items-end">
+        <span className={`${big ? "text-xl" : "text-base"} font-bold tabular-nums whitespace-nowrap`}>{money(goods)}</span>
+        <span className="text-xs text-ink-muted">goods only · delivery charge not set</span>
+      </span>
+    );
+  return (
+    <span className="flex flex-col items-end text-right">
+      <span className={`${big ? "text-xl" : "text-base"} font-bold tabular-nums whitespace-nowrap`}>
+        {isSet(delivered) ? money(delivered) : "not available"}
+      </span>
+      <span className="text-xs font-semibold text-ink-muted">delivered</span>
+      <Breakdown goods={goods} delivery={delivery} home={home} />
+    </span>
+  );
+}
+
 // ---------------------------------------------------------------- quote
 
-function versusHome(o: QuoteOption, unit: string) {
+function versusHome(o: QuoteOption, unit: string, set: boolean) {
+  if (set) {
+    if (!isSet(o.vs_home_delivered)) return null;
+    const d = Number(o.vs_home_delivered);
+    if (d === 0) return "Same delivered price as home";
+    return `${money(Math.abs(d))} ${d > 0 ? "more" : "less"} than home, delivered`;
+  }
   if (o.vs_home_per_unit === null) return null;
   const d = Number(o.vs_home_per_unit);
   if (d === 0) return "Same price as home";
@@ -67,30 +112,25 @@ function versusHome(o: QuoteOption, unit: string) {
 function OptionRow({ o, q, live, busy, send, expired, home }: {
   o: QuoteOption; q: QuoteCard; live: boolean; busy: boolean; send: Send; expired: boolean; home?: boolean;
 }) {
-  const vs = versusHome(o, q.unit);
+  const set = q.delivery_charge_status === "set";
+  const vs = versusHome(o, q.unit, set);
   return (
     <div className={`flex flex-col gap-3 p-4 ${home ? "border-l-4 border-hesa" : ""}`}>
       <div className="flex items-start justify-between gap-3">
-        <div>
-          <p className="font-semibold">{o.warehouse}</p>
+        <div className="min-w-0">
+          <p className="font-semibold break-words">{o.warehouse}</p>
           <p className="text-xs text-ink-muted">
-            {home ? "Your home warehouse · no delivery needed" : [o.district, o.state].filter(Boolean).join(", ")}
+            {home ? "Your home warehouse" : [o.district, o.state].filter(Boolean).join(", ")}
             {!home && o.distance_km !== null && <> · about {Number(o.distance_km).toLocaleString("en-IN", { maximumFractionDigits: 1 })} km (straight line)</>}
           </p>
+          <p className="text-xs text-ink-muted tabular-nums">
+            {money(o.unit_price)} per {q.unit}
+          </p>
         </div>
-        <div className="text-right">
-          <p className={`${home ? "text-xl" : "text-base"} font-bold tabular-nums whitespace-nowrap`}>{money(o.unit_price)}</p>
-          <p className="text-xs text-ink-muted">per {q.unit}</p>
-        </div>
+        <FinalPrice goods={o.goods_total} delivery={o.delivery_rs} delivered={o.delivered_total} set={set} big={home} home={o.is_home} />
       </div>
       <div className="flex items-end justify-between gap-3">
-        <div className="text-sm">
-          <p>
-            Goods total <span className="font-semibold tabular-nums whitespace-nowrap">{money(o.goods_total)}</span>
-          </p>
-          {vs && <p className="text-xs text-ink-muted">{vs}</p>}
-          {!home && <p className="text-xs text-ink-muted">Delivery charge not set</p>}
-        </div>
+        <div className="text-sm">{vs && <p className="text-xs text-ink-muted">{vs}</p>}</div>
         {o.actions.map((a) => (
           <Button
             key={a.message}
@@ -130,6 +170,7 @@ function QuoteView({ q, live, busy, send, change }: { q: QuoteCard; live: boolea
             </p>
             <p className="mt-1 text-sm">
               Quantity <span className="font-semibold">{qty(q.match.qty)} {q.match.units}</span>
+              {q.total_pieces && <span className="text-ink-muted"> · {qty(q.total_pieces)} pieces in all</span>}
             </p>
           </div>
           <Button variant="secondary" disabled={busy} onClick={() => change(q.match!.change_text)}>
@@ -177,36 +218,54 @@ function QuoteView({ q, live, busy, send, change }: { q: QuoteCard; live: boolea
 
       {q.split && (
         <div className="flex flex-col gap-2">
-          <Title>Split order (all parts or none)</Title>
+          <Title>{q.status === "unavailable" ? "Where the stock is (within your allowed area)" : "Split order (all parts or none)"}</Title>
           <div className="rounded-md border border-line bg-white">
             <ul className="divide-y divide-line">
               {q.split.parts.map((p) => (
                 <li key={p.part_no} className="flex items-start justify-between gap-3 px-4 py-3 text-sm">
-                  <span>
-                    <span className="font-semibold">{p.warehouse}</span>
+                  <span className="min-w-0">
+                    <span className="font-semibold break-words">{p.warehouse}</span>
                     {p.is_home && <span className="text-ink-muted"> (home)</span>}
                     <span className="block text-xs text-ink-muted">
                       {qty(p.qty)} {plural(q.unit, p.qty)} at {money(p.unit_price)} per {q.unit}
+                      {!p.is_home && p.distance_km && <> · about {Number(p.distance_km).toLocaleString("en-IN", { maximumFractionDigits: 1 })} km</>}
                     </span>
                   </span>
-                  <span className="font-semibold tabular-nums whitespace-nowrap">{money(p.goods_total)}</span>
+                  <FinalPrice goods={p.goods_total} delivery={p.delivery_rs} delivered={p.delivered_total} set={q.delivery_charge_status === "set"} home={p.is_home} />
                 </li>
               ))}
             </ul>
             <div className="flex items-end justify-between gap-3 border-t border-line p-4">
               <div className="text-sm">
-                <p>
-                  Combined goods total <span className="font-semibold tabular-nums whitespace-nowrap">{money(q.split.goods_total)}</span>
-                </p>
-                <p className="text-xs text-ink-muted">Delivery charge not set · every supplying manager must approve</p>
+                {q.delivery_charge_status === "set" ? (
+                  <>
+                    <p>
+                      All parts, delivered{" "}
+                      <span className="font-bold tabular-nums whitespace-nowrap">
+                        {isSet(q.split.delivered_total) ? money(q.split.delivered_total) : "not available"}
+                      </span>
+                    </p>
+                    <Breakdown goods={q.split.goods_total} delivery={q.split.delivery_rs} />
+                    <p className="text-xs text-ink-muted">Every supplying manager must approve</p>
+                  </>
+                ) : (
+                  <>
+                    <p>
+                      Combined goods total <span className="font-semibold tabular-nums whitespace-nowrap">{money(q.split.goods_total)}</span>
+                    </p>
+                    <p className="text-xs text-ink-muted">Delivery charge not set · every supplying manager must approve</p>
+                  </>
+                )}
                 {!q.split.complete && (
                   <p className="text-xs text-red-800">
-                    Covers only {qty(q.split.covered_qty)} of {qty(q.qty)} {q.units}; it can't be booked.
+                    {q.status === "unavailable"
+                      ? `Together ${qty(q.split.covered_qty)} of ${qty(q.qty)} ${q.units}. Ask for a new quote for what is available; nothing is booked until you say yes.`
+                      : `Covers only ${qty(q.split.covered_qty)} of ${qty(q.qty)} ${q.units}; it can't be booked.`}
                   </p>
                 )}
               </div>
               {q.split.actions.map((a) => (
-                <Button key={a.message} disabled={!live || busy || expired} onClick={() => send(a.message, "Book split")}>
+                <Button key={a.message} disabled={!live || busy || expired} onClick={() => send(a.message, a.label)}>
                   {a.label}
                 </Button>
               ))}
@@ -215,7 +274,13 @@ function QuoteView({ q, live, busy, send, change }: { q: QuoteCard; live: boolea
         </div>
       )}
 
-      <p className="text-xs text-ink-muted">Goods price only. Delivery charge not set. Nothing is booked until you confirm.</p>
+      {(quoted || q.split?.complete) && (
+      <p className="text-xs text-ink-muted">
+        {q.delivery_charge_status === "set"
+          ? `Prices are delivered to your home warehouse${q.deliver_to ? `, ${q.deliver_to}` : ""}: goods plus delivery from each other warehouse (placeholder rate). Nothing is booked until you confirm.`
+          : "Goods price only. Delivery charge not set. Nothing is booked until you confirm."}
+      </p>
+      )}
       {q.policy_text && (
         <details className="text-xs text-ink-muted">
           <summary className="cursor-pointer">Policy</summary>
@@ -257,7 +322,10 @@ function QuestionView({ c, text, live, busy, send }: { c: QuestionCard; text: st
   if (c.ask === "pack")
     return (
       <div className="flex flex-col gap-2">
-        <p className="text-sm font-semibold">{c.product} comes in more than one pack. Which one?</p>
+        {c.note && <Note tone="warn">{c.note}</Note>}
+        <p className="text-sm font-semibold">
+          {(c.items?.length ?? 0) > 1 ? `${c.product} comes in more than one pack. Which one?` : `${c.product} comes in this pack. Choose it, then say how many.`}
+        </p>
         <ul className="divide-y divide-line overflow-hidden rounded-md border border-line bg-white">
           {c.items?.map((i) => (
             <li key={i.n}>
@@ -328,7 +396,7 @@ function QuestionView({ c, text, live, busy, send }: { c: QuestionCard; text: st
 
 // ---------------------------------------------------------------- confirmation
 
-function ConfirmView({ c, live, busy, send }: { c: ConfirmCard; live: boolean; busy: boolean; send: Send }) {
+function ConfirmView({ c, live, busy, send, inCall }: { c: ConfirmCard; live: boolean; busy: boolean; send: Send; inCall?: boolean }) {
   const [expired, setExpired] = useState(false);
   if (c.action === "cancel") {
     const unit = UNIT_NAMES[c.uom_code ?? ""] ?? c.uom_code ?? "";
@@ -351,6 +419,7 @@ function ConfirmView({ c, live, busy, send }: { c: ConfirmCard; live: boolean; b
     );
   }
   const unit = UNIT_NAMES[c.uom_code ?? ""] ?? c.uom_code ?? "";
+  const delivered = c.delivered_total !== undefined || c.delivery_rs !== undefined;
   return (
     <div className="flex flex-col gap-3">
       <p className="font-semibold">Confirm booking</p>
@@ -362,38 +431,64 @@ function ConfirmView({ c, live, busy, send }: { c: ConfirmCard; live: boolean; b
       <ul className="divide-y divide-line rounded-md border border-line bg-white text-sm">
         {c.parts?.map((p, i) => (
           <li key={i} className="flex items-start justify-between gap-3 px-4 py-3">
-            <span>
-              <span className="font-semibold">{p.warehouse}</span>
+            <span className="min-w-0">
+              <span className="font-semibold break-words">{p.warehouse}</span>
               {p.is_home && <span className="text-ink-muted"> (home)</span>}
               <span className="block text-xs text-ink-muted">
                 {qty(p.qty)} {plural(unit, p.qty)} at {money(p.unit_price)} per {unit}
               </span>
             </span>
-            <span className="font-semibold tabular-nums whitespace-nowrap">{money(p.goods_total)}</span>
+            {delivered ? (
+              <Breakdown goods={p.goods_total} delivery={p.delivery_rs} home={p.is_home} />
+            ) : (
+              <span className="font-semibold tabular-nums whitespace-nowrap">{money(p.goods_total)}</span>
+            )}
           </li>
         ))}
-        <li className="flex justify-between px-4 py-3">
-          <span>Goods total</span>
-          <span className="font-bold tabular-nums whitespace-nowrap">{money(c.goods_total)}</span>
-        </li>
-        <li className="flex justify-between px-4 py-3 text-ink-muted">
-          <span>Delivery charge</span>
-          <span>not set</span>
-        </li>
+        {delivered ? (
+          <li className="flex items-start justify-between gap-3 px-4 py-3">
+            <span>
+              Delivered to {c.deliver_to ?? "your home warehouse"}
+              <span className="block">
+                <Breakdown goods={c.goods_total ?? "0"} delivery={c.delivery_rs} />
+              </span>
+            </span>
+            <span className="text-lg font-bold tabular-nums whitespace-nowrap">
+              {isSet(c.delivered_total) ? money(c.delivered_total) : "not available"}
+            </span>
+          </li>
+        ) : (
+          <>
+            <li className="flex justify-between px-4 py-3">
+              <span>Goods total</span>
+              <span className="font-bold tabular-nums whitespace-nowrap">{money(c.goods_total)}</span>
+            </li>
+            <li className="flex justify-between px-4 py-3 text-ink-muted">
+              <span>Delivery charge</span>
+              <span>not set</span>
+            </li>
+          </>
+        )}
       </ul>
       <p className="text-sm text-ink-muted">
         {c.hold_hours ? `The stock will be held for ${c.hold_hours} hours` : "The stock will be held"} for the warehouse
         manager&apos;s approval{c.order_type === "split" ? "; every supplying warehouse's manager must approve" : ""}.
       </p>
       <Validity expiresAt={c.expires_at ?? null} onExpired={setExpired} />
-      <div className="flex gap-2">
-        <Button disabled={!live || busy || expired} onClick={() => send("yes", "Yes, book")}>
-          Yes, book
-        </Button>
-        <Button variant="secondary" disabled={!live || busy} onClick={() => send("no", "No")}>
-          No
-        </Button>
-      </div>
+      {inCall && live ? (
+        // During a call the booking is confirmed by voice: the assistant reads it back and books only on a
+        // clear spoken yes (checked on the server). No Confirm button here.
+        <Note tone="warn">On the call: listen to the read-back, then say yes to book or no to stop.</Note>
+      ) : (
+        <div className="flex gap-2">
+          <Button disabled={!live || busy || expired} onClick={() => send("yes", "Yes, book")}>
+            Yes, book
+          </Button>
+          <Button variant="secondary" disabled={!live || busy} onClick={() => send("no", "No")}>
+            No
+          </Button>
+        </div>
+      )}
     </div>
   );
 }
@@ -419,7 +514,14 @@ export function OrderParts({ o }: { o: OrderCard["order"] }) {
               </span>
               {p.reason && <span className="block text-xs text-red-800">{p.reason}</span>}
             </span>
-            <span className="font-semibold tabular-nums whitespace-nowrap">{money(p.line_total)}</span>
+            <span className="flex flex-col items-end">
+              <span className="font-semibold tabular-nums whitespace-nowrap">{money(p.line_total)}</span>
+              {isSet(p.delivery_rs) && (
+                <span className="text-xs text-ink-muted tabular-nums whitespace-nowrap">
+                  + delivery {money(p.delivery_rs)}
+                </span>
+              )}
+            </span>
           </li>
         );
       })}
@@ -440,8 +542,21 @@ function OrderView({ c }: { c: OrderCard }) {
       </div>
       {c.event === "already_booked" && <Note>Nothing new was booked.</Note>}
       <p className="text-sm">
-        {qty(o.qty)} {plural(unit, o.qty)} of <span className="font-semibold">{o.product}</span> · goods total{" "}
-        <span className="font-semibold tabular-nums whitespace-nowrap">{money(o.goods_total)}</span> · delivery charge not set
+        {qty(o.qty)} {plural(unit, o.qty)} of <span className="font-semibold">{o.product}</span>
+        {isSet(o.delivered_total) ? (
+          <>
+            {" "}· delivered to {o.home_warehouse}{" "}
+            <span className="font-bold tabular-nums whitespace-nowrap">{money(o.delivered_total)}</span>
+            <span className="block">
+              <Breakdown goods={o.goods_total} delivery={o.delivery_total} />
+            </span>
+          </>
+        ) : (
+          <>
+            {" "}· goods total <span className="font-semibold tabular-nums whitespace-nowrap">{money(o.goods_total)}</span> · delivery
+            charge not set
+          </>
+        )}
       </p>
       <OrderParts o={o} />
       {o.status === "pending_approval" && o.hold_until && (
@@ -494,14 +609,14 @@ function ErrorView({ c, text, live, busy, send, refreshMessage }: { c: ErrorCard
   );
 }
 
-export default function CardView({ card, text, live, busy, send, change, refreshMessage }: Props) {
+export default function CardView({ card, text, live, busy, send, change, refreshMessage, inCall }: Props) {
   switch (card.type) {
     case "quote":
       return <QuoteView q={card} live={live} busy={busy} send={send} change={change} />;
     case "question":
       return <QuestionView c={card} text={text} live={live} busy={busy} send={send} />;
     case "confirm":
-      return <ConfirmView c={card} live={live} busy={busy} send={send} />;
+      return <ConfirmView c={card} live={live} busy={busy} send={send} inCall={inCall} />;
     case "order":
       return <OrderView c={card} />;
     case "error":

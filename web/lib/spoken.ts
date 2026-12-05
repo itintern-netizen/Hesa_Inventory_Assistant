@@ -38,12 +38,23 @@ function validity(expiresAt: string | null, now: number): string {
   return ` Price valid for ${m} ${m === 1 ? "minute" : "minutes"}.`;
 }
 
+/** One final price: the delivered price when the delivery charge is set, else the goods total. */
+function finalPrice(goods: string | null | undefined, delivered: string | null | undefined, set: boolean): string {
+  if (set) return delivered ? `delivered to your location it will be ${rupees(delivered)}` : "the delivered price is not available";
+  return `total ${rupees(goods)}`;
+}
+
 function quote(q: QuoteCard, now: number): string {
+  const set = q.delivery_charge_status === "set";
   const what = `${q.product}, ${count(q.qty)} ${q.units}.`;
   if (q.status === "quoted") {
     const parts = [what];
     if (q.home) {
-      parts.push(`Your home warehouse ${q.home.warehouse}: ${rupees(q.home.unit_price)} per ${q.unit}, total ${rupees(q.home.goods_total)}.`);
+      parts.push(
+        set
+          ? `Your home warehouse ${q.home.warehouse}: ${finalPrice(q.home.goods_total, q.home.delivered_total, set)}.`
+          : `Your home warehouse ${q.home.warehouse}: ${rupees(q.home.unit_price)} per ${q.unit}, total ${rupees(q.home.goods_total)}.`,
+      );
     } else {
       parts.push("Your home warehouse does not have the full quantity.");
     }
@@ -51,7 +62,9 @@ function quote(q: QuoteCard, now: number): string {
     if (near) {
       const more = q.nearby.length - 1;
       parts.push(
-        `${q.home ? "Nearby" : "Nearest"}: ${near.warehouse}, ${rupees(near.unit_price)} per ${q.unit}, total ${rupees(near.goods_total)}` +
+        (set
+          ? `${q.home ? "Other warehouse" : "Cheapest delivered"}: ${near.warehouse}, ${finalPrice(near.goods_total, near.delivered_total, set)}`
+          : `${q.home ? "Nearby" : "Nearest"}: ${near.warehouse}, ${rupees(near.unit_price)} per ${q.unit}, total ${rupees(near.goods_total)}`) +
           (more > 0 ? `, and ${more} more on screen.` : "."),
       );
     }
@@ -61,7 +74,8 @@ function quote(q: QuoteCard, now: number): string {
     const list = q.split.parts.map((p) => `${p.warehouse} ${count(p.qty)}`).join(", ");
     return (
       `No single warehouse has ${count(q.qty)} ${q.units} of ${q.product}. ` +
-      `Split from ${q.split.parts.length} warehouses: ${list}. Combined total ${rupees(q.split.goods_total)}.` +
+      `Split from ${q.split.parts.length} warehouses: ${list}. ` +
+      (set ? `All together, ${finalPrice(q.split.goods_total, q.split.delivered_total, set)}.` : `Combined total ${rupees(q.split.goods_total)}.`) +
       (q.split.complete ? validity(q.expires_at, now) + " Tap Book split to continue." : " The split does not cover the full quantity.")
     );
   }
@@ -113,7 +127,10 @@ export function spokenFor(card: Card | null | undefined, now: number = Date.now(
         const unit = unitOf(card.uom_code);
         const from = (card.parts ?? []).map((p) => p.warehouse).join(" and ");
         return (
-          `Please check: ${count(card.qty)} ${units(unit, card.qty ?? 2)} of ${card.product} from ${from}, total ${rupees(card.goods_total)}.` +
+          `Please check: ${count(card.qty)} ${units(unit, card.qty ?? 2)} of ${card.product} from ${from}, ` +
+          (card.delivered_total !== undefined && card.delivered_total !== null
+            ? `delivered to your location it will be ${rupees(card.delivered_total)}.`
+            : `total ${rupees(card.goods_total)}.`) +
           " Tap Yes, book on the screen to confirm."
         );
       }
@@ -123,7 +140,8 @@ export function spokenFor(card: Card | null | undefined, now: number = Date.now(
       if (card.event === "already_booked") return `Order ${o.order_id} is already booked. Nothing new was booked.`;
       if (card.event === "status") return `Order ${o.order_id}, ${o.product}: ${o.status_text}.`;
       return (
-        `Booked order ${o.order_id}: ${count(o.qty)} ${units(unit, o.qty)} of ${o.product}, total ${rupees(o.goods_total)}.` +
+        `Booked order ${o.order_id}: ${count(o.qty)} ${units(unit, o.qty)} of ${o.product}, ` +
+        (o.delivered_total ? `delivered price ${rupees(o.delivered_total)}.` : `total ${rupees(o.goods_total)}.`) +
         (o.status === "pending_approval" ? " Waiting for the warehouse manager's approval." : ` Status ${o.status_text}.`)
       );
     }
