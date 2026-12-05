@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, dateTimeIST, money, qty } from "@/lib/api";
 import type { OrderDetail, OrderSummary } from "@/lib/types";
-import { OrderParts } from "./ChatCards";
+import { Breakdown, OrderParts } from "./ChatCards";
 import { useSession } from "./Shell";
 import { Button, Note, Panel, StatusBadge } from "./ui";
 
@@ -52,9 +52,18 @@ function OrderRow({ o, reload, signedOut }: { o: OrderSummary; reload: () => voi
       <p className="mt-2 text-sm">
         <span className="font-semibold">{o.product}</span> <span className="text-ink-muted">(SKU {o.sku}, {o.pack})</span>
       </p>
-      <p className="text-sm">
-        {qty(o.qty)} {o.units} · goods total <span className="font-semibold tabular-nums whitespace-nowrap">{money(o.goods_total)}</span> · delivery charge not set
-      </p>
+      {o.delivered_total ? (
+        <p className="text-sm">
+          {qty(o.qty)} {o.units} · delivered <span className="font-bold tabular-nums whitespace-nowrap">{money(o.delivered_total)}</span>
+          <span className="block">
+            <Breakdown goods={o.goods_total} delivery={o.delivery_total} />
+          </span>
+        </p>
+      ) : (
+        <p className="text-sm">
+          {qty(o.qty)} {o.units} · goods total <span className="font-semibold tabular-nums whitespace-nowrap">{money(o.goods_total)}</span> · delivery charge not set
+        </p>
+      )}
       <p className="text-xs text-ink-muted">
         {o.order_type === "split" ? `Split from ${o.parts} warehouses: ` : "From "}
         {o.warehouses}
@@ -129,7 +138,7 @@ export default function Orders() {
   }, [load]);
 
   return (
-    <div className="flex flex-col gap-3 px-3 py-4 sm:px-4">
+    <div className="mx-auto flex w-full max-w-5xl flex-col gap-3 px-3 py-4 sm:px-4 lg:px-6">
       <div className="flex items-center justify-between">
         <h1 className="text-lg font-bold">My Orders</h1>
         <Button variant="secondary" className="min-h-9" onClick={load}>

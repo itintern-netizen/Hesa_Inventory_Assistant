@@ -3,7 +3,7 @@
 // Dispatch and Mark delivered. Everything goes to the existing FastAPI /api/manager/* endpoints,
 // which take the manager and warehouse from the session cookie. Each action needs a confirm tap;
 // the procedures check every rule again.
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import {
   ACTION_LABEL,
@@ -52,7 +52,8 @@ function OrderCard({ o, busy, run }: { o: ManagerOrder; busy: boolean; run: (a: 
         </dd>
         <dt className="text-ink-muted">Total</dt>
         <dd>
-          <span className="font-semibold tabular-nums whitespace-nowrap">{o.amount}</span> <span className="text-ink-muted">({o.price}, goods only)</span>
+          <span className="font-semibold tabular-nums whitespace-nowrap">{o.amount}</span> <span className="text-ink-muted">({o.price}, goods)</span>
+          <span className="block text-xs text-ink-muted">Delivery from this warehouse: {o.delivery ?? "not set"}</span>
         </dd>
       </dl>
       {o.split && <p className="mt-1 text-xs text-ink-muted">Split order: {o.parts} warehouses. It is ready for delivery only when every warehouse approves.</p>}
@@ -116,6 +117,10 @@ export default function ManagerApp() {
   const [busy, setBusy] = useState(false);
   const [flash, setFlash] = useState<Flash>(null);
   const [loadError, setLoadError] = useState("");
+  const [newCount, setNewCount] = useState(0);
+  const seen = useRef<Set<number> | null>(null); // pending order ids already shown
+  const busyRef = useRef(false);
+  busyRef.current = busy;
 
   const signedOut = useCallback(() => {
     setOrders(null);
@@ -128,8 +133,29 @@ export default function ManagerApp() {
     if (r.status === 401) return signedOut();
     if (!r.ok) return setLoadError(r.data.message ?? "Orders could not be read just now.");
     setLoadError("");
+    const pending = r.data.orders.filter((o) => tabOf(o) === "pending").map((o) => o.order_id);
+    if (seen.current) {
+      const fresh = pending.filter((id) => !seen.current!.has(id)).length;
+      if (fresh) setNewCount((n) => n + fresh);
+    }
+    seen.current = new Set([...(seen.current ?? []), ...pending]);
     setOrders(r.data.orders);
   }, [signedOut]);
+
+  // Updates by itself: new orders appear without Refresh (every 10 s while the page is visible,
+  // and at once when the tab comes back into view). Skipped while an action is running.
+  useEffect(() => {
+    if (!me?.signed_in) return;
+    const tick = () => {
+      if (document.visibilityState === "visible" && !busyRef.current) void loadOrders();
+    };
+    const id = setInterval(tick, 10_000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [me?.signed_in, loadOrders]);
 
   const loadMe = useCallback(async () => {
     const r = await api<ManagerMe>("/api/manager/me").catch(() => null);
@@ -169,8 +195,8 @@ export default function ManagerApp() {
   }, [orders]);
 
   return (
-    <div className="mx-auto flex min-h-dvh w-full max-w-5xl flex-col">
-      <header className="sticky top-0 z-20 flex items-center justify-between border-b-4 border-hesa bg-charcoal px-4 py-3 text-white">
+    <div className="mx-auto flex min-h-dvh w-full max-w-5xl flex-col lg:max-w-none">
+      <header className="sticky top-0 z-20 flex items-center justify-between border-b-4 border-hesa bg-charcoal px-4 py-3 text-white lg:px-6">
         <span className="text-lg font-bold tracking-tight">
           Hesa Stock <span className="ml-1 text-sm font-semibold text-neutral-300">Approvals</span>
         </span>
@@ -192,7 +218,7 @@ export default function ManagerApp() {
       ) : !me.signed_in ? (
         <SignIn onSignedIn={loadMe} endpoint="/api/manager/login" hint="Warehouse managers: your phone number and PIN." />
       ) : (
-        <main className="flex flex-1 flex-col gap-3 px-3 py-4 sm:px-4">
+        <main className="flex min-w-0 flex-1 flex-col gap-3 px-3 py-4 sm:px-4 lg:px-6">
           <div className="flex items-center justify-between gap-2">
             <h1 className="text-xl font-bold">Orders for {me.warehouse}</h1>
             <Button variant="secondary" disabled={busy} onClick={loadOrders}>
@@ -227,6 +253,23 @@ export default function ManagerApp() {
             </div>
           )}
           {loadError && <Note tone="error">{loadError}</Note>}
+          {newCount > 0 && (
+            <div role="status" aria-live="polite" className="flex items-center gap-2">
+              <Note tone="warn">
+                {newCount === 1 ? "1 new order arrived." : `${newCount} new orders arrived.`}{" "}
+                <button
+                  type="button"
+                  className="font-semibold underline"
+                  onClick={() => {
+                    setTab("pending");
+                    setNewCount(0);
+                  }}
+                >
+                  Show pending
+                </button>
+              </Note>
+            </div>
+          )}
 
           <Panel>
             {orders === null ? (

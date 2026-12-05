@@ -15,6 +15,7 @@ export type ManagerOrder = {
   qty: string;
   price: string;
   amount: string;
+  delivery?: string; // this warehouse's delivery charge to the officer's home warehouse, or "not set"
   decision: string | null;
   part_status: string;
   parts: number;

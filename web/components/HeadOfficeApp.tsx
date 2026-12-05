@@ -128,7 +128,12 @@ function Orders({ orders }: { orders: HoOrder[] | null }) {
             <span className="block text-xs text-ink-muted">{o.pack}</span>
           </td>
           <td className={`${TD} whitespace-nowrap tabular-nums`}>{o.qty}</td>
-          <td className={`${TD} whitespace-nowrap font-semibold tabular-nums`}>{o.goods_total}</td>
+          <td className={`${TD} whitespace-nowrap tabular-nums`}>
+            <span className="font-semibold">{o.delivered_total ?? o.goods_total}</span>
+            <span className="block text-xs text-ink-muted">
+              {o.delivered_total ? `goods ${o.goods_total} + delivery ${o.delivery}` : "goods only · delivery not set"}
+            </span>
+          </td>
           <td className={TD}>{o.warehouses}</td>
           <td className={TD}>
             <StatusBadge status={o.status} text={o.status_text} />

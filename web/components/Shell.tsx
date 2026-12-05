@@ -1,5 +1,6 @@
 "use client";
-// App frame: Hesa Stock header, sign-in gate, bottom navigation (Chat, My Orders).
+// App frame: Hesa Stock header, sign-in gate, navigation (Chat, My Orders): at the bottom on phones and
+// tablets, in the header on laptops and desktops (1024px and up, full width).
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
@@ -47,11 +48,33 @@ export default function Shell({ children }: { children: ReactNode }) {
   // The manager (/manager) and head office (/head-office) apps have their own sign-in and frame.
   if (ownFrame) return <>{children}</>;
 
+  const tabs = [
+    { href: "/", label: "Chat" },
+    { href: "/orders", label: "My Orders" },
+  ];
+  const isActive = (href: string) => (href === "/" ? pathname === "/" : pathname.startsWith(href));
+
   return (
-    <div className="mx-auto flex min-h-dvh w-full max-w-3xl flex-col">
-      <header className="sticky top-0 z-20 flex items-center justify-between border-b-4 border-hesa bg-charcoal px-4 py-3 text-white">
-        <span className="text-lg font-bold tracking-tight">
-          Hesa Stock
+    <div className="mx-auto flex min-h-dvh w-full max-w-3xl flex-col lg:max-w-none">
+      <header className="sticky top-0 z-20 flex items-center justify-between gap-4 border-b-4 border-hesa bg-charcoal px-4 py-3 text-white lg:h-16 lg:px-6 lg:py-0">
+        <span className="flex items-center gap-8">
+          <span className="text-lg font-bold tracking-tight">Hesa Stock</span>
+          {me?.signed_in && (
+            <nav className="hidden h-16 items-stretch gap-1 lg:flex" aria-label="Main">
+              {tabs.map((t) => (
+                <Link
+                  key={t.href}
+                  href={t.href}
+                  aria-current={isActive(t.href) ? "page" : undefined}
+                  className={`flex items-center border-b-4 px-3 text-sm font-semibold ${
+                    isActive(t.href) ? "border-hesa text-white" : "border-transparent text-neutral-300 hover:text-white"
+                  }`}
+                >
+                  {t.label}
+                </Link>
+              ))}
+            </nav>
+          )}
         </span>
         {me?.signed_in && (
           <div className="flex items-center gap-3 text-right text-xs">
@@ -72,14 +95,11 @@ export default function Shell({ children }: { children: ReactNode }) {
         <SignIn onSignedIn={load} />
       ) : (
         <SessionContext.Provider value={{ me, signedOut }}>
-          <main className="flex flex-1 flex-col pb-16">{children}</main>
-          <nav className="fixed inset-x-0 bottom-0 z-20 border-t border-line bg-white" aria-label="Main">
+          <main className="flex min-w-0 flex-1 flex-col pb-16 lg:pb-0">{children}</main>
+          <nav className="fixed inset-x-0 bottom-0 z-20 border-t border-line bg-white lg:hidden" aria-label="Main">
             <div className="mx-auto grid max-w-3xl grid-cols-2">
-              {[
-                { href: "/", label: "Chat" },
-                { href: "/orders", label: "My Orders" },
-              ].map((t) => {
-                const active = t.href === "/" ? pathname === "/" : pathname.startsWith(t.href);
+              {tabs.map((t) => {
+                const active = isActive(t.href);
                 return (
                   <Link
                     key={t.href}
