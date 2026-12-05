@@ -1,0 +1,31 @@
+@import "tailwindcss";
+
+/* Hesa brand */
+@theme {
+  --color-hesa: #f9bd17;
+  --color-hesa-dark: #e0a800;
+  --color-hesa-soft: #fff6dc;
+  --color-charcoal: #313131;
+  --color-ink-muted: #6b6b6b;
+  --color-line: #e4e4e4;
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+}
+
+html,
+body {
+  background-color: #fff;
+  color: var(--color-charcoal);
+}
+
+/* faint grid background */
+body {
+  background-image:
+    linear-gradient(to right, rgb(49 49 49 / 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgb(49 49 49 / 0.045) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-charcoal);
+  outline-offset: 2px;
+}
