@@ -78,11 +78,16 @@ class Repo(ResolverRepo):
         return {"order_id": self.by_key[key], "already_booked": False}
 
     def order_get(self, order_id, user_id):
-        h = dict(order_id=order_id, invoice_no=f"PF-{order_id:06d}", uom_code="bx", qty=D(5), product="Santoor Soap 43 gm",
-                 goods_total=D("520.00"), status=getattr(self, "status", "pending_approval"),
-                 hold_until=dt.datetime(2026, 12, 6, 6, 30), closed_reason=None)
-        return h, [dict(part_no=1, warehouse="MP-Jhabua-Kishanpuri", incharge_name="In-charge J", qty=D(5),
-                        decision="pending", part_status="reserved")]
+        # the columns app.usp_order_get returns (migration 015)
+        h = dict(order_id=order_id, invoice_no=f"PF-{order_id:06d}", uom_code="bx", pcs_per_unit=D(12), qty=D(5),
+                 product="Santoor Soap 43 gm", sku_code="S43", order_type="single", goods_total=D("520.00"),
+                 status=getattr(self, "status", "pending_approval"), created_at=dt.datetime(2026, 12, 5, 6, 30),
+                 updated_at=dt.datetime(2026, 12, 5, 6, 30), hold_until=dt.datetime(2026, 12, 6, 6, 30),
+                 closed_reason=None, quote_id=1, officer="Officer", officer_phone="+910000000000",
+                 home_warehouse="GJ-Dahod", home_district="Dahod", home_state="Gujarat")
+        return h, [dict(part_no=1, warehouse_id=36, warehouse="MP-Jhabua-Kishanpuri", district="Jhabua",
+                        state="Madhya Pradesh", incharge_name="In-charge J", qty=D(5), unit_price=D("104.00"),
+                        line_total=D("520.00"), decision="pending", reason=None, part_status="reserved")]
 
     def order_list(self, user_id):
         return [dict(order_id=501, invoice_no="PF-000501", uom_code="bx", qty=D(5), product="Santoor Soap 43 gm",
@@ -412,3 +417,71 @@ def test_planning_questions_go_to_the_planning_agents_without_the_model():
     out = sup.turn("p", "likely shortages next week", 29, "Gujarat", 12)
     assert agents(out)[1] == "Demand planning" and "No likely shortages at GJ-Dahod in the next 7 days" in out["text"]
     assert model.calls == []
+
+
+# ---- a yes/no answers only the newest question ----------------------------------------------------
+
+def cancels(repo):
+    return [c for c in repo.calls if isinstance(c, tuple) and c[0] == "cancel"]
+
+
+def test_yes_to_a_new_did_you_mean_never_books_the_waiting_order():
+    sup, repo, _ = build()
+    say(sup, "5 box santoor soap 43 gm", "book option 2")           # booking waits for yes
+    out = say(sup, "horliks 5 rs 2 dabba")                           # new request: "Did you mean ...?"
+    assert "Did you mean Horlicks 5/- (SKU 1030)?" in out["text"]
+    assert out["notice"]["code"] == "book_dropped" and out["text"].startswith(out["notice"]["text"])
+    assert "nothing was booked" in out["notice"]["text"]
+    out = say(sup, "haan")                                           # answers the product question
+    assert places(repo) == [] and out["kind"] == "quote" and out["resolution"]["sku_code"] == "1030"
+    assert "notice" not in out
+    out = say(sup, "yes")                                            # nothing is waiting any more
+    assert places(repo) == []
+
+
+def test_yes_with_a_product_named_is_a_new_request_not_a_booking():
+    sup, repo, _ = build()
+    say(sup, "5 box santoor soap 43 gm", "book option 2")
+    out = say(sup, "haan horliks 5 rs")
+    assert places(repo) == [] and out["notice"]["code"] == "book_dropped"
+    assert agents(out)[:2] == ["Supervisor", "Product Resolver"]
+
+
+def test_plain_yes_still_books_the_waiting_order():
+    sup, repo, _ = build()
+    out = say(sup, "5 box santoor soap 43 gm", "book option 2", "yes")
+    assert len(places(repo)) == 1 and "notice" not in out
+
+
+def test_yes_to_a_new_question_never_cancels_the_waiting_order():
+    sup, repo, _ = build()
+    say(sup, "my orders")
+    out = say(sup, "cancel my order")
+    assert "Cancel order #501" in out["text"]
+    out = say(sup, "horliks 5 rs 2 dabba")
+    assert out["notice"]["code"] == "cancel_dropped" and "order #501 is not cancelled" in out["notice"]["text"]
+    say(sup, "haan")
+    say(sup, "yes")
+    assert cancels(repo) == []
+
+
+def test_any_other_message_drops_the_waiting_cancel():
+    sup, repo, _ = build()
+    say(sup, "cancel order 501")
+    out = say(sup, "hello")
+    assert out["kind"] == "help" and out["notice"]["code"] == "cancel_dropped"
+    say(sup, "yes")
+    assert cancels(repo) == []
+
+
+def test_a_booking_question_replaces_an_open_did_you_mean():
+    sup, repo, _ = build()
+    say(sup, "5 box santoor soap 43 gm")
+    out = say(sup, "horliks 5 rs 2 dabba")
+    assert "Did you mean" in out["text"]
+    say(sup, "book option 1")                                        # the newest question: book Santoor?
+    out = say(sup, "yes")
+    assert len(places(repo)) == 1 and out["card"]["event"] == "booked"
+    out = say(sup, "haan")                                           # the Horlicks question is gone
+    assert out["kind"] != "quote" and "Horlicks" not in out["text"]
+    assert len({p[2] for p in places(repo)}) == 1                    # same request key: nothing new booked

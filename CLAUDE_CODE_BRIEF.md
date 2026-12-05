@@ -227,3 +227,61 @@ Applies to goods-only chat quotes (`app.usp_quote_goods`, migration 011). TEST-r
     - split across sources; transfer cost not set; nothing saved or moved.
   - Page `/planning` (sign-in as officer or manager), chat "aged stock" / "shortages", command `.venv/bin/python app/run_planning.py [--warehouse N]`. Footer "Based on generated demand and stock dates".
 - **Tests:** `tests/test_orders_db.py`, `tests/test_orders_concurrency.py` (committed rows, deleted after), `tests/test_planning.py`, plus order and planning cases in `tests/test_agents.py`.
+
+### Web app, step 1: setup + field officer app (built 2026-12-05)
+- **Stack:** `web/` = Next.js 16.5 (App Router, Turbopack), React 19.3, TypeScript, Tailwind 4, Inter via next/font.
+  - FastAPI, the agents and SQL Server are unchanged as the backend.
+  - `web/next.config.ts` rewrites `/api/*`, `/invoice/:id` and `/app.css` to FastAPI (`BACKEND_URL`, default http://127.0.0.1:8000), so the httpOnly `wh_session` cookie stays same-origin.
+  - Next.js never touches the database or the model. Telemetry is off in the npm scripts.
+- **Run:** FastAPI `.venv/bin/python app/main.py` (:8000); web `cd web && npm run dev` (:3000). Next 16 allows only one dev server per folder. The old pages on :8000 (/, /manager, /planning) still work.
+- **Structured JSON (additive; no quote/price/policy/order logic changed):**
+  - `app/cards.py` builds a whitelisted `card` for every chat reply from the agents' own results:
+    - `question`: ask = product / pack / confirm / qty;
+    - `quote`: match, home, nearby, split, expires_at, `delivery_charge_status` "not set";
+    - `confirm`: action = book / cancel;
+    - `order`: booked / already_booked / status;
+    - `error`: code; plus cancelled, dropped, orders_link.
+  - Buttons carry `actions: [{label, message}]`, the same words an officer could type.
+  - `to_json` refuses floor_price and other internal columns. Decimals go out as strings, times as UTC ISO with Z.
+  - Agents gained only extra fields: Resolver `options`; Procurement `home_ref_*`, `total_sellable_qty`, `short_qty`, `district`; Order `card` and `Order.order_card()`.
+- **New endpoints:**
+  - `GET /api/orders` and `GET /api/orders/{id}`: this officer's orders only.
+  - `POST /api/orders/{id}/cancel`: `app.usp_order_cancel`, which decides.
+  - `/api/me` adds `home_state`; `/api/chat` adds `kind` and `card`.
+- **Migration 018** (backup `backups/inventory_pre018_20261205T172746Z.bak`): `app.usp_order_history @user_id, @top=50`, read-only, with `can_cancel` matching usp_order_cancel's rule.
+- **Tests:** `tests/test_web_api.py`.
+  - In a rolled-back test, a refused order call (THROW with XACT_ABORT) ends the whole transaction, so put refusals last.
+
+### Web app, step 2: voice (built 2026-12-05; frontend only)
+- **Engine:** browser Web Speech API. `web/lib/voice/` holds the interfaces (`types.ts`: SpeechInput, SpeechOutput), the state machine (`state.ts`) and the Web Speech implementation (`webSpeech.ts`). `index.ts` is the one place to swap in another engine (for example Gemini Live).
+  - Chrome's recognition sends audio to Google's speech service and needs internet.
+- **Spoken replies:** `web/lib/spoken.ts` builds an English sentence per card from card fields only, never from reply text. It is spoken with the chosen language's voice, falling back to English with a notice on screen.
+- **Safety:** a voice transcript only fills the text box. A voice message containing a yes-word (any of the 4 languages) is never sent: bookings, cancels and "Did you mean" answers need a tap on the card's button. Typed messages work as before.
+- **Language:** en-IN (default), hi-IN, gu-IN, te-IN. Stored in localStorage, as is the speaker on/off setting.
+- **Tests:** `cd web && npm test` (Node's built-in runner, no extra packages): `tests/spoken.test.ts`, `tests/voice.test.ts`.
+- **Yes/no answers only the newest question (fixed):** any message the Supervisor does not route to the Order agent drops a booking or cancel waiting for yes (`Order.drop_pending`); the reply starts with a note and carries `notice {code: book_dropped|cancel_dropped, text}`, shown above the card and spoken from fixed sentences. A short yes that also names something ("haan horliks 5 rs") is a new request, not a yes. When the Order agent asks for yes, an open "Did you mean?" is cleared (`ProductResolver.drop_yes_no_question`). Tests: `tests/test_agents.py` (the last six). Voice still never sends yes-words.
+
+## Web app, step 3: warehouse manager app (/manager in web/)
+
+- `web/app/manager/page.tsx`, `web/components/ManagerApp.tsx`, `web/lib/manager.ts`, `web/tests/manager.test.ts`.
+- Uses the existing FastAPI endpoints only (`/api/manager/login|me|logout|orders|decide|dispatch|deliver`, `/invoice/{id}`);
+  manager and warehouse come from the `wh_manager` session cookie. No backend or database change.
+- Tabs by this warehouse's part: Pending approval, Ready for delivery, Dispatched, Delivered (last 30 days).
+  Buttons only where the server's `can_decide/can_dispatch/can_deliver` allow; each needs a confirm tap; Dispatch warns
+  that stock on hand is lowered for good.
+- `Shell` skips the officer frame on /manager; `SignIn` takes the endpoint and hint as props.
+- The old FastAPI page at :8000/manager is unchanged. Tests: `tests/test_web_api.py` (manager endpoints, rolled back).
+
+## Web app, step 4: head office app (/head-office in web/)
+
+- Migration 019 (backup `backups/inventory_pre019_20261205T192235Z.bak`): role CHECK now named `ck_app_user_role`
+  and allows `head_office`; `app.usp_head_office_orders @user_id, @warehouse_id` (read only, refuses non head office: 50801).
+- Login: `db/set_head_office_pin.py --phone 9XXXXXXXXX --name "Full name"` (creates the login, then PIN), `--list`.
+- FastAPI: `/api/head-office/login|me|logout|overview|orders`, cookie `wh_head_office`; all need that session.
+  `ChatService.head_office_overview` reshapes `Planning.run()` (unchanged) for GJ and MP warehouses only; `to_json`
+  refuses forbidden keys. No model involved.
+- Web: `app/head-office/page.tsx`, `components/HeadOfficeApp.tsx`, `lib/headOffice.ts`, `tests/headOffice.test.ts`.
+  Sidebar: Shortages, Old stock, Orders (read only). Header text is plain "Hesa Stock" in all three web apps.
+- `/api/planning` and `/planning` (old page) by session role (`planning_viewer` in app/main.py): head office all
+  warehouses, manager only `home_warehouse_id` from the session, field officer 403, nobody 401.
+  Not changed: officers' chat planning answers (their home warehouse) still link to /planning, which now refuses them.
