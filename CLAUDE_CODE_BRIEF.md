@@ -146,7 +146,7 @@ Azure SQL note: `schema.sql` uses `CREATE DATABASE` and `USE`, which need adjust
 ## Chat app (built on step 2; step 3 not started)
 
 - `app/` — FastAPI, one page, bound to 127.0.0.1 (`HOST` in `app/config.py`). Connects only as `wh_app`. No Qdrant, Redis or voice.
-- LLM: OpenAI-compatible endpoint from `.env` (`LLM_BASE_URL`, `LLM_MODEL`, `LLM_API_KEY`); local Ollama `qwen2.5-coder:3b`. The Windows host IP seen from WSL can change after a reboot: `ip route show default | awk '{print $3}'`.
+- LLM: Gemini only (google-genai SDK, Google AI Studio key `GEMINI_API_KEY`): `LOGIC_MODEL` for the agents, `LIVE_MODEL` for voice calls, `EMBED_MODEL` for the pilot SKU search. No local models.
 - The LLM only extracts product words, quantity, unit and pack size. `app/llm.py:validate` keeps a value only if it appears in the officer's own words; otherwise the app asks. The LLM never sees stock, prices, distances or warehouse names, and its text is never shown.
 - Product matching is in Python over `app.usp_product_catalog`. One product is picked only when every typed word matches its name; misspellings or several matches always give a numbered list. Packs come from `app.usp_product_variants`; several packs also give a list.
 - Migration 010: goods-only quotes (`app.usp_quote_goods`, `delivery_mode = 'not_set'`) for real officers only (THROW 50612 for TEST officers). No floor price and no delivery columns are returned. The reply says "Delivery charge not set" and sorts warehouses by straight-line distance. (Extended by migration 011: see the price comparison decision below.) `app.usp_quote` (TEST rate) is unchanged for the step 2 tests.
@@ -182,11 +182,10 @@ Applies to goods-only chat quotes (`app.usp_quote_goods`, migration 011). TEST-r
   - A number with a want-word ("2 chahiye") is a quantity, never a list choice.
   - A bare number before any product is chosen is a SKU lookup.
   - A number written after the product words without a unit ("santoor soap 41") is part of the name; the agent asks how many.
-- **Model independence:** every chat model is created in `app/models.py` (`make_chat_model`), from `LLM_PROVIDER`, `LLM_MODEL`, `LLM_BASE_URL`, `LLM_API_KEY` in `.env`. The agent imports no provider library and names no model; a test checks this.
-  - Gemini later: `pip install langchain-google-genai`, then `LLM_PROVIDER=google_genai`, `LLM_MODEL`, `LLM_API_KEY`. No code change.
+- **Model independence:** every chat model is created in `app/models.py` (`make_chat_model`, Gemini `LOGIC_MODEL`), and the Gemini client only in `app/gemini.py`, from `GEMINI_API_KEY` in `.env`. The agent imports no provider library and names no model; a test checks this.
   - LangSmith tracing is forced off in `app/config.py`.
 - **In the app:** the chat page sends each message to the agent. A resolution is shown on screen (a green "Resolved: ..." line) and passed unchanged to the existing goods-only quote with the home price comparison.
-- **Packages:** langgraph, langchain-core, langchain-openai (with openai, tiktoken, httpx as dependencies).
+- **Packages:** langgraph, langchain-core, google-genai.
 - **Backup before 012:** `backups/inventory_pre012_20261204T182819Z.bak`.
 - **Migration runner:** `db/migrate.py` now reads CRLF as LF when hashing. Migrations 007–011 had been converted to CRLF on disk after commit (line endings only). Consider adding a `.gitattributes` with `*.sql text eol=lf`.
 - **Tests:**
@@ -285,3 +284,45 @@ Applies to goods-only chat quotes (`app.usp_quote_goods`, migration 011). TEST-r
 - `/api/planning` and `/planning` (old page) by session role (`planning_viewer` in app/main.py): head office all
   warehouses, manager only `home_warehouse_id` from the session, field officer 403, nobody 401.
   Not changed: officers' chat planning answers (their home warehouse) still link to /planning, which now refuses them.
+
+## One application, real data; call language; product embeddings (2026-12-06)
+- `/pilot` and `/pilot/dashboard` are no longer mounted in `app/main.py` (and removed from `web/next.config.ts`
+  rewrites). The SQLite pilot is unused; its files under `app/pilot/` are kept, not deleted.
+- Live call on the officer screen: language selector beside Start call (Auto, English, Hindi, Telugu, Gujarati),
+  saved in localStorage (`wh_call_lang`), sent as `/api/voice/ws?lang=`. `voice_tools.system_instruction(lang)`:
+  Auto follows the officer, one language per reply; a chosen language is used for the whole call including the
+  read-back. Product, SKU and warehouse names stay as in the catalog. Missing values -> "not available".
+  If `LIVE_LANGUAGE_CODE` is set in .env, the chosen language's code (en-IN/hi-IN/te-IN/gu-IN) replaces it per call.
+- Voice quote facts now lead with the home warehouse: `home_warehouse`, `home_has_full_quantity`, `home_has`
+  (home sellable qty from `home_ref_qty`), `home_price_per_unit`, `total_sellable_everywhere`. From the card only.
+- Embeddings: `app/product_vectors.py` + `app/build_product_embeddings.py` (run by hand; `--dry-run` sends nothing).
+  GJ+MP products (385 on 2026-12-06), name/SKU/aliases only, cache `data/cache/product_vectors.json`. Used by the
+  Product Resolver only when no exact word match and the cache is complete; such matches are always confirmed.
+  `EMBED_MIN_SCORE` (default 0.6) is uncalibrated.
+- `/manager` (web and old page) re-reads orders every 10 s while visible; the web page shows "N new orders arrived".
+
+## Voice booking, own delivery rate, responsive web (2026-12-06)
+- **Delivery (migration 020, backup `backups/inventory_pre020_20261205T210040Z.bak`):** real officers' quotes use
+  delivery mode `own_rate`. Charge per supplying warehouse = straight-line km (2 decimals) x `delivery_rate_per_km`,
+  at least `delivery_min_charge_rs`, rounded up to the rupee (`dbo.fn_delivery_charge`); home 0. Both settings are
+  PLACEHOLDERS (5, 100): `db/policy.py set delivery_rate_per_km 6 --reason ...`. Nearby options are chosen and numbered
+  by delivered price (goods + delivery), then distance. Split selection is unchanged (nearest first); each part adds its
+  charge. New columns: `quote.delivery_per_km/delivery_min_rs`, `quote_line.delivery_rs`, `order_item.delivery_rs`,
+  `sales_order.delivery_total` (NULL on older rows = "not set"). Goods prices and floor checks unchanged.
+- **Voice booking:** `confirm_booking` tool + `app/voice_confirm.py` gate (server code): clear yes (pilot word lists +
+  Gujarati) in a new turn after an uninterrupted read-back, quote valid, same quote still pending; then the Order
+  agent's usual "yes" (same SQL re-checks, request key). Interrupted read-back -> must be read again. The model gets
+  one delivered price per warehouse, no breakdown. During a call the booking card has no Yes/No buttons.
+- **Web:** lg (1024px+) full width; officer screen two columns (left call/chat/input, right current quote + recent
+  orders); nav in header on lg, bottom bar below lg. Manager full width on lg; head office already had a side menu.
+
+## Live call speaks everything (2026-12-06)
+- `voice_tools.speech(card)` builds the words for every quote / question / booking card from card fields
+  (up to 3 items, then "N more are on the screen"; one delivered price per warehouse; never floor or breakdown).
+  Tool results carry it as `say`; the instruction makes the model say all of it. `/api/chat` also returns `say`,
+  used for screen taps during a call and for read-aloud.
+- Short everywhere ("unavailable"): Procurement now also runs `usp_split_goods`, so the quote lists where the
+  stock is within policy (qty, distance, delivered price) and offers "Quote the N available" (a new quote; no auto-book).
+  Such quotes show no validity time and no "Nothing is booked until you confirm".
+- Units: "10 pieces" keeps its unit (follow-ups and extraction fallback); no per-piece pack -> the app asks for the
+  pack instead of reading 10 as 10 boxes. Box/bag quotes and read-backs give total pieces (10 x 576 = 5,760).
