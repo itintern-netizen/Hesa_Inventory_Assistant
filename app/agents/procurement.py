@@ -189,13 +189,17 @@ class Procurement:
             return out
         out.update(status=header["status"], quote_id=header["quote_id"],
                    policy_max_km=header.get("policy_max_km"), policy_states=header.get("policy_states"),
-                   options=[{k: l[k] for k in ("option_no", "warehouse_id", "warehouse", "state", "is_home",
-                                               "unit_price", "goods_total", "distance_km")} for l in lines],
+                   options=[{**{k: l[k] for k in ("option_no", "warehouse_id", "warehouse", "state", "is_home",
+                                                  "unit_price", "goods_total", "distance_km")},
+                             "district": l.get("district")} for l in lines],
                    split=split, split_parts=[{k: l[k] for k in ("part_no", "warehouse_id", "warehouse", "state",
                                                                 "is_home", "qty", "unit_price", "goods_total")}
                                              for l in parts or []],
                    expires_at=header["expires_at"], product=header["product"], sku_code=header["sku_code"],
                    uom_code=header["uom_code"], pcs_per_unit=header["pcs_per_unit"], qty=header["requested_qty"],
+                   home_warehouse=header.get("home_warehouse"), home_ref_unit_price=header.get("home_ref_unit_price"),
+                   home_ref_qty=header.get("home_ref_qty"), total_sellable_qty=header.get("total_sellable_qty"),
+                   short_qty=header.get("short_qty"),
                    text=format_quote(header, lines, split, parts or []))
         out["seconds"] = round(time.perf_counter() - t0, 3)
         return out

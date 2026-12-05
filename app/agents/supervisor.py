@@ -31,6 +31,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 
+import cards
 import matcher
 from agents.order import Order, read_message
 from agents.planning import Planning
@@ -83,6 +84,11 @@ HELP = ("Tell me the product and how many you need, for example \"5 boxes of San
         "Say \"my orders\" for order status.")
 REFUSE_OTHER = "Sorry, I can only help with stock and prices of our products. Tell me the product and how many you need."
 ORDER_NOTE = "Here is the quote first; nothing is booked until you pick an option and reply yes."
+YES_FILLER = {"it", "this", "that", "please", "pls", "plz", "kar", "karo", "kardo", "do", "de", "dijiye", "go", "ahead",
+              "sure", "done", "right", "theek", "thik", "hai", "h", "na", "ho", "gaya", "yaar"}
+DROPPED = {"book": "The booking that was waiting for your yes is dropped; nothing was booked. Book again from the quote "
+                   "if you still need it.",
+           "cancel": "The cancel that was waiting for your yes is dropped; order #{order_id} is not cancelled."}
 ORDER_NOTE_ASK = "Let's find the product first; nothing is booked until you pick an option and reply yes."
 
 
@@ -106,6 +112,7 @@ class State(TypedDict, total=False):
     order_out: dict | None
     home_warehouse_id: int | None
     plan_what: str | None
+    dropped: dict | None        # the booking/cancel that was waiting for yes, dropped this turn
     reply: dict
     context: dict
     runs: Annotated[list, merge_runs]
@@ -196,19 +203,25 @@ class Supervisor:
         t = time.perf_counter()
         msg = s["message"]
         base = {"resolver_out": None, "procurement": None, "policy": None, "order_note": False, "order_out": None,
-                "plan_what": None}
+                "plan_what": None, "dropped": None}
         stage, rstate = self._resolver_stage(config["configurable"]["thread_id"])
         offered = len(rstate.get("candidates") or []) if stage == "choose_product" else len(rstate.get("packs") or [])
 
+        thread_id = config["configurable"]["thread_id"]
+        pending, last_key = self.order.pending(thread_id)
+
         def done(route, how, **kw):
-            return {**base, **kw, "route": route, "runs": self._run(s, "Supervisor", t, step="route", how=how)}
+            # A yes/no answers only the newest question: anything not for the Order agent drops
+            # the booking or cancel that was waiting for yes, and the reply says so.
+            dropped = self.order.drop_pending(thread_id) if pending and route != "order" else None
+            return {**base, **kw, "route": route, "dropped": dropped,
+                    "runs": self._run(s, "Supervisor", t, step="route", how=how)}
 
         if not msg:
             return done("help", "rule")
-        pending, last_key = self.order.pending(config["configurable"]["thread_id"])
         toks = normalize(msg)
         yes_no = bool(toks) and len(toks) <= 4 and bool(set(toks) & (YES | NO))
-        if pending and yes_no:
+        if pending and yes_no and not self._names_product(msg):
             return done("order", "rule: answer to the order question")
         if read_message(msg)[0]:
             return done("order", "rule: order wording")
@@ -252,6 +265,12 @@ class Supervisor:
                         how, plan_what="aged" if set(toks) & AGED_WORDS else "shortages")
         return done("resolver", how)
 
+    @staticmethod
+    def _names_product(msg):
+        """True when a short yes/no message also carries other words, such as a product
+        ("haan horliks 5 rs"): that is a new request, not an answer to the waiting question."""
+        return bool(_product_words_left(msg, ORDER_WORDS | GREETING | YES_FILLER))
+
     # ---- agents
 
     def _plan(self, s):
@@ -270,8 +289,10 @@ class Supervisor:
     def _order(self, s, config):
         t = time.perf_counter()
         ctx = s.get("context") or {}
-        out = contextvars.Context().run(self.order.turn, config["configurable"]["thread_id"], s["message"],
-                                        s["user_id"], ctx.get("quote"))
+        thread_id = config["configurable"]["thread_id"]
+        out = contextvars.Context().run(self.order.turn, thread_id, s["message"], s["user_id"], ctx.get("quote"))
+        if self.order.pending(thread_id)[0]:
+            self.resolver.drop_yes_no_question(thread_id)     # the booking/cancel is now the newest question
         return {"order_out": out, "runs": self._run(s, "Order", t)}
 
     def _resolve(self, s, config):
@@ -322,11 +343,13 @@ class Supervisor:
             reply = {"kind": "refused", "text": REFUSE_OTHER, "choices": [], "resolution": None}
         elif route in ("order", "planning"):
             reply = dict(s["order_out"])
+            reply["card"] = cards.add_actions(reply.get("card"))
         else:
             r = s["resolver_out"]
             if r.get("kind") != "resolved":
                 text = r["text"]
-                reply = {"kind": r["kind"], "text": text, "choices": r.get("choices") or [], "resolution": None}
+                reply = {"kind": r["kind"], "text": text, "choices": r.get("choices") or [], "resolution": None,
+                         "card": cards.question(r)}
             else:
                 proc, pol = s.get("procurement") or {}, s.get("policy")
                 parts = [proc.get("text") or "Sorry, I couldn't get a quote for that."]
@@ -337,6 +360,7 @@ class Supervisor:
                 reply = {"kind": "quote", "text": "\n".join(p for p in parts if p), "choices": [],
                          "resolution": r["resolution"], "status": proc.get("status"),
                          "quote_id": proc.get("quote_id")}
+                reply["card"] = cards.quote(proc, r["resolution"], Policy.text(pol) if pol is not None else None)
                 hint = booking_hint(proc)
                 if hint:
                     reply["text"] += "\n" + hint
@@ -346,4 +370,9 @@ class Supervisor:
                            if proc.get("quote_id") else None)
             if s.get("order_note"):
                 reply["text"] = (ORDER_NOTE if reply["kind"] == "quote" else ORDER_NOTE_ASK) + "\n" + reply["text"]
+        dropped = s.get("dropped")
+        if dropped:
+            note = DROPPED[dropped["kind"]].format(order_id=dropped.get("order_id"))
+            reply["text"] = note + "\n" + reply["text"]
+            reply["notice"] = {"code": dropped["kind"] + "_dropped", "text": note}
         return {"reply": reply, "context": ctx, "runs": self._run(s, "Supervisor", t, step="reply")}
