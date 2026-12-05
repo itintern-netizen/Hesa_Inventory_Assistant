@@ -10,6 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
+import cards
 import config
 from agents.product_resolver import ProductResolver, pack_label
 from agents.planning import Planning
@@ -22,6 +23,7 @@ from service import ChatService
 STATIC = Path(__file__).resolve().parent / "static"
 COOKIE = "wh_session"
 MGR_COOKIE = "wh_manager"
+HO_COOKIE = "wh_head_office"
 SESSION_SECONDS = 8 * 3600
 HEADERS = {"Content-Security-Policy": "default-src 'self'; style-src 'self'; script-src 'self'; "
                                       "connect-src 'self'; frame-ancestors 'none'",
@@ -56,6 +58,7 @@ def create_app(service=None):
     svc = service
     sessions = {}
     managers = {}
+    head_offices = {}
     # Local-only app: no tracing, metrics or log export. (FastAPI's built-in OpenTelemetry hook also
     # fails with the installed opentelemetry-api, so it stays off.)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None,
@@ -85,12 +88,40 @@ def create_app(service=None):
             s.last_seen = time.time()
         return s
 
+    def current_head_office(request):
+        token = request.cookies.get(HO_COOKIE)
+        s = head_offices.get(token) if token else None
+        if s and time.time() - s.last_seen > SESSION_SECONDS:
+            head_offices.pop(token, None)
+            return None
+        if s:
+            s.last_seen = time.time()
+        return s
+
     @app.get("/")
     def page():
         return FileResponse(STATIC / "index.html")
 
+    def planning_viewer(request):
+        """Who may read planning data, from the session only: head office sees every warehouse,
+        a manager only their own warehouse, field officers nothing. -> (session, warehouse_id, status)."""
+        ho = current_head_office(request)
+        if ho:
+            return ho, None, 200
+        m = current_manager(request)
+        if m:
+            return m, m.home_warehouse_id, 200
+        return None, None, 403 if current(request) else 401
+
+    PLANNING_DENIED = {401: "Please sign in on the approval page (/manager) first.",
+                       403: "Planning is for head office and warehouse managers only."}
+
     @app.get("/planning")
-    def planning_page():
+    def planning_page(request: Request):
+        viewer, _, status = planning_viewer(request)
+        if not viewer:
+            return HTMLResponse(f"<!DOCTYPE html><title>Planning</title><p>{PLANNING_DENIED[status]}</p>"
+                                '<p><a href="/manager">Manager sign-in</a></p>', status_code=status)
         return FileResponse(STATIC / "planning.html")
 
     @app.get("/planning.js")
@@ -99,13 +130,17 @@ def create_app(service=None):
 
     @app.get("/api/planning")
     def planning(request: Request):
-        """Aged stock and likely shortages, warehouse-wise. For signed-in officers and managers.
-        Suggestions only; nothing is saved or moved."""
-        viewer = current(request) or current_manager(request)
+        """Aged stock and likely shortages, warehouse-wise. Head office: all warehouses; a manager:
+        only their own warehouse (from the session); field officers: refused. Suggestions only."""
+        viewer, warehouse_id, status = planning_viewer(request)
         if not viewer:
-            return JSONResponse({"message": "Please sign in on the chat or approval page first."}, status_code=401)
-        report = Planning(svc.repo).run()
-        report["you"] = {"name": viewer.name, "warehouse": viewer.home_warehouse}
+            return JSONResponse({"message": PLANNING_DENIED[status]}, status_code=status)
+        report = Planning(svc.repo).run(warehouse_id)
+        if warehouse_id is not None:
+            # Only this warehouse's own rows (sources suggested for its shortages stay, by name).
+            report["warehouses"] = [w for w in report["warehouses"] if w["warehouse_id"] == warehouse_id]
+            report["names"] = {warehouse_id: report["names"].get(warehouse_id)}
+        report["you"] = {"name": viewer.name, "warehouse": viewer.home_warehouse or "All warehouses"}
         return report
 
     @app.get("/manager")
@@ -167,6 +202,48 @@ def create_app(service=None):
     def manager_deliver(body: OrderIn, request: Request):
         return manager_action(request, svc.deliver, body.order_id)
 
+    # ---- head office (web app /head-office): JSON only, read only, head office session only
+
+    @app.get("/api/head-office/me")
+    def head_office_me(request: Request):
+        s = current_head_office(request)
+        return {"signed_in": bool(s), **({"name": s.name} if s else {})}
+
+    @app.post("/api/head-office/login")
+    def head_office_login(body: LoginIn):
+        s, message = svc.sign_in_head_office(body.phone, body.pin)
+        if not s:
+            return JSONResponse({"ok": False, "message": message}, status_code=401)
+        token = secrets.token_urlsafe(32)
+        head_offices[token] = s
+        response = JSONResponse({"ok": True, "name": s.name})
+        response.set_cookie(HO_COOKIE, token, httponly=True, samesite="strict", max_age=SESSION_SECONDS)
+        return response
+
+    @app.post("/api/head-office/logout")
+    def head_office_logout(request: Request):
+        head_offices.pop(request.cookies.get(HO_COOKIE), None)
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(HO_COOKIE)
+        return response
+
+    @app.get("/api/head-office/overview")
+    def head_office_overview(request: Request, warehouse_id: int | None = None):
+        s = current_head_office(request)
+        if not s:
+            return JSONResponse({"message": "Please sign in."}, status_code=401)
+        out = svc.head_office_overview(s.user_id, warehouse_id)
+        if out is None:
+            return JSONResponse({"message": "Not a Gujarat or Madhya Pradesh warehouse."}, status_code=400)
+        return cards.to_json(out)
+
+    @app.get("/api/head-office/orders")
+    def head_office_orders(request: Request, warehouse_id: int | None = None):
+        s = current_head_office(request)
+        if not s:
+            return JSONResponse({"message": "Please sign in."}, status_code=401)
+        return {"orders": cards.to_json(svc.head_office_orders(s.user_id, warehouse_id))}
+
     # ---- proforma invoice: the ordering officer, or a manager of a supplying warehouse
 
     @app.get("/invoice/{order_id}")
@@ -192,7 +269,7 @@ def create_app(service=None):
         s = current(request)
         if not s:
             return JSONResponse({"signed_in": False})
-        return {"signed_in": True, "name": s.name, "home": s.home_warehouse}
+        return {"signed_in": True, "name": s.name, "home": s.home_warehouse, "home_state": s.home_state}
 
     @app.post("/api/login")
     def login(body: LoginIn):
@@ -229,7 +306,35 @@ def create_app(service=None):
         links = [{"text": str(x["text"]), "href": str(x["href"])} for x in r.links
                  if str(x.get("href", "")).startswith(("/invoice/", "/planning"))]
         return {"reply": r.text, "choices": r.choices, "resolved": resolved, "runs": runs, "links": links,
+                "kind": r.kind, "card": cards.to_json(r.card) if r.card else None, "notice": r.notice,
                 "seconds": round(time.perf_counter() - t0, 2)}
+
+    # ---- officer orders (web app): JSON only, this officer's orders only
+
+    @app.get("/api/orders")
+    def officer_orders(request: Request):
+        s = current(request)
+        if not s:
+            return JSONResponse({"message": "Please sign in again."}, status_code=401)
+        return {"orders": cards.to_json(svc.officer_orders(s.user_id))}
+
+    @app.get("/api/orders/{order_id}")
+    def officer_order(order_id: int, request: Request):
+        s = current(request)
+        if not s:
+            return JSONResponse({"message": "Please sign in again."}, status_code=401)
+        o = svc.officer_order(s.user_id, order_id)
+        if not o:
+            return JSONResponse({"message": f"I can't find order #{order_id} for you."}, status_code=404)
+        return {"order": cards.to_json(o)}
+
+    @app.post("/api/orders/{order_id}/cancel")
+    def officer_cancel(order_id: int, request: Request):
+        s = current(request)
+        if not s:
+            return JSONResponse({"ok": False, "message": "Please sign in again."}, status_code=401)
+        ok, message = svc.officer_cancel(s.user_id, order_id)
+        return JSONResponse({"ok": ok, "message": message}, status_code=200 if ok else 409)
 
     return app
 
