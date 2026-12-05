@@ -24,7 +24,10 @@ sys.path[:0] = [str(ROOT / "app"), str(ROOT / "db"), str(ROOT / "tests")]
 import config  # noqa: E402
 from common import connect, hash_pin  # noqa: E402
 from conftest import Db, ceil_paise, km  # noqa: E402
-from llm import Extractor  # noqa: E402
+from agents.product_resolver import ProductResolver  # noqa: E402
+from agents.supervisor import Supervisor  # noqa: E402
+from eval_resolver import drive  # noqa: E402
+from models import make_chat_model  # noqa: E402
 from repo import Repo  # noqa: E402
 from service import ChatService, money, qty_text  # noqa: E402
 
@@ -50,7 +53,7 @@ CASES = [
     (["suhas basmati rice 1 kg 10 packet"], "2948", "pcs", 0, 10),
     (["boost 5/- ek box"], "351", "bx", 720, 1),
     (["dabur red paste 10/- 100 pcs bhejo"], "407", "pcs", 0, 100),
-    (["santoor soap 41", "4"], "669", "bx", 168, 4),
+    (["santoor soap 41"], "669", "bx", 168, 4),
     (["Do you have Rin bar 10 rs? need 6 boxes"], "1380", "bx", 84, 6),
     (["sugar s30 50 kg 600 bori"], "1197", "gunny bag", 0, 600),
     (["lifebuoy 10rs 20000 piece"], "1288", "pcs", 0, 20000),
@@ -190,54 +193,28 @@ def main():
         digest, salt, it = hash_pin(PIN)
         db.q("EXEC dbo.usp_set_officer_pin %s, %s, %s, %s", (uid, digest, salt, it))
 
-        svc = ChatService(Repo(as_app), Extractor(config.load()))
+        repo = Repo(as_app)
+        agent = ProductResolver(repo, make_chat_model(json_output=True))
+        svc = ChatService(repo, Supervisor(repo, agent.model, agent))
         session, msg = svc.sign_in(PHONE, PIN)
         assert session, msg
         assert svc.sign_in(PHONE, "000000")[0] is None
         print(f"Signed in (rolled-back officer, home {session.home_warehouse}). {len(CASES)} requests.\n")
 
         results, times = [], []
-        for turns, sku, uom, pcs, qty in CASES:
-            session.reset()
+        for i, (turns, sku, uom, pcs, qty) in enumerate(CASES):
+            session.thread_id = f"eval-chat-{i}"
             exp = expected_for(db, args.home, sku, uom, pcs, qty) if sku else None
-            transcript, problems, reply = [], [], None
-            queue = list(turns)
-            steps = 0
-            while queue and steps < 6:
-                steps += 1
-                text = queue.pop(0)
-                t0 = time.perf_counter()
-                r = svc.handle(session, text)
-                times.append(time.perf_counter() - t0)
-                transcript.append((text, r.text))
-                reply = r.text
-                if exp and session.stage == "choose_product":
-                    idx = next((i for i, p in enumerate(session.choices, 1) if p["sku_code"] == sku), None)
-                    if idx is None:
-                        problems.append("expected product not offered")
-                        break
-                    queue.insert(0, str(idx))
-                elif exp and session.stage == "choose_variant":
-                    idx = next((i for i, v in enumerate(session.variants, 1)
-                                if v["uom_code"] == uom and Decimal(v["pcs_per_unit"]) == Decimal(pcs)), None)
-                    if idx is None:
-                        problems.append("expected pack not offered")
-                        break
-                    queue.insert(0, str(idx))
-                elif exp and session.stage == "need_qty" and not queue:
-                    problems.append("asked for the quantity again")
-                    break
-            if exp:
-                if session.product is None or session.product["sku_code"] != sku:
-                    problems.append(f"ended on product {session.product and session.product['sku_code']}")
-                elif session.qty not in (None, qty) and not problems:
-                    problems.append(f"quantity {session.qty}, expected {qty}")
-                if not problems:
-                    problems += check_reply(reply, exp, qty)
-            else:
-                if "Rs " in (reply or ""):
-                    problems.append("quoted something for a non-order message")
-            leak = leaks("\n".join(t[1] for t in transcript), exp["floors"] if exp else [])
+            want = (sku, uom, pcs, qty) if sku else "ask"
+            ok, problems, transcript, t = drive(agent, session.thread_id, turns, want, style_seed=i,
+                                                turn_fn=lambda text: svc.handle(session, text))
+            times += t
+            reply = transcript[-1][1] if transcript else ""
+            if exp and ok:
+                problems += check_reply(reply, exp, qty)
+            if not exp and "Rs " in reply:
+                problems.append("quoted something for a non-order message")
+            leak = leaks("\n".join(x[1] for x in transcript), exp["floors"] if exp else [])
             problems += [f"LEAK: {x}" for x in leak]
             results.append(dict(request=turns[0], expected=exp["status"] if exp else "no quote",
                                 ok=not problems, problems=problems, transcript=transcript))
