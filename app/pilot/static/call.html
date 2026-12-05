@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pilot: call the stock assistant</title>
+<link rel="stylesheet" href="/pilot/static/pilot.css">
+</head>
+<body>
+<header class="top">
+  <strong>Hyderabad pilot</strong>
+  <nav><a href="/pilot" aria-current="page">Caller</a> <a href="/pilot/dashboard">Warehouse dashboard</a></nav>
+</header>
+<p id="keyBanner" class="banner warn" hidden></p>
+<p id="demoBanner" class="banner demo">DEMO DATA</p>
+<main class="wrap">
+  <section class="panel">
+    <label class="row">Caller's base warehouse
+      <select id="home">
+        <option value="SEC">Secunderabad Central Hub</option>
+        <option value="HYN">Hyderabad North Depot</option>
+        <option value="GCH">Gachibowli Fulfillment Center</option>
+      </select>
+    </label>
+    <div class="row">
+      <button id="start" class="primary" type="button">Start call</button>
+      <button id="mute" type="button" hidden aria-pressed="false">Mute</button>
+      <button id="end" class="danger" type="button" hidden>End call</button>
+      <span id="state" class="state" role="status" aria-live="polite">Not in a call</span>
+      <span id="timer" class="mono" hidden>0:00</span>
+    </div>
+    <p id="callError" class="error" role="alert" hidden></p>
+    <div id="transcript" class="transcript" aria-label="Live transcript">
+      <p class="muted">Say the product, how many, and where from. The assistant reads the order back and waits for your yes.</p>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Results</h2>
+    <div id="results" aria-live="polite"><p class="muted">Stock, quotes and orders appear here.</p></div>
+  </section>
+
+  <section class="panel">
+    <h2>Type instead</h2>
+    <div id="chatLog" class="chatlog"></div>
+    <form id="chatForm" class="row">
+      <input id="chatInput" maxlength="500" autocomplete="off" placeholder="e.g. 20 bags sona masoori rice" aria-label="Message">
+      <button class="primary" type="submit">Send</button>
+    </form>
+  </section>
+</main>
+<script src="/pilot/static/common.js"></script>
+<script src="/pilot/static/call.js"></script>
+</body>
+</html>
