@@ -115,6 +115,9 @@ class Repo:
     def order_list(self, user_id):
         return self._clean(self._sets("EXEC app.usp_order_list %s", (user_id,)))[0]
 
+    def order_history(self, user_id, top=50):
+        return self._clean(self._sets("EXEC app.usp_order_history %s, %s", (user_id, top)))[0]
+
     def order_cancel(self, user_id, order_id):
         return self._sets("EXEC app.usp_order_cancel %s, %s", (user_id, order_id))[0][0]
 
@@ -129,6 +132,10 @@ class Repo:
 
     def order_deliver(self, manager_id, order_id):
         return self._sets("EXEC app.usp_order_deliver %s, %s", (manager_id, order_id))[0][0]
+
+    def head_office_orders(self, user_id, warehouse_id=None):
+        """Migration 019: every warehouse's orders, read only; the procedure checks the head office role."""
+        return self._clean(self._sets("EXEC app.usp_head_office_orders %s, %s", (user_id, warehouse_id)))[0]
 
     # ---- aged stock and demand planning (migration 017). Read only; no floor price.
 
