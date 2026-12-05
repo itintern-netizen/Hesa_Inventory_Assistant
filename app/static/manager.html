@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Order approvals</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header>
+    <h1>Order approvals (warehouse managers)</h1>
+    <span id="who"></span>
+    <button id="logout" type="button" hidden>Sign out</button>
+  </header>
+  <main>
+    <form id="login" hidden autocomplete="off">
+      <h2>Manager sign in</h2>
+      <label>Phone number <input id="phone" type="tel" inputmode="tel" maxlength="20" required></label>
+      <label>PIN <input id="pin" type="password" inputmode="numeric" maxlength="8" required></label>
+      <button type="submit">Sign in</button>
+      <p id="login-msg" role="alert"></p>
+    </form>
+    <section id="list" hidden>
+      <p id="msg" role="status"></p>
+      <div id="orders"></div>
+      <p class="note">Each order's stock is held until approved, or released when rejected, cancelled or not
+        decided in time. A split order is ready for delivery only when every supplying warehouse approves.
+        Delivery charge is not set. Manager logins are TEST logins.</p>
+    </section>
+  </main>
+  <script src="/manager.js"></script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Aged stock and demand planning</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header>
+    <h1>Aged stock and demand planning</h1>
+    <span id="who"></span>
+  </header>
+  <main class="wide">
+    <p id="msg" role="status">Loading…</p>
+    <p id="settings" class="note"></p>
+    <label id="pick-label" hidden>Warehouse <select id="pick"></select></label>
+    <div id="warehouses"></div>
+    <p class="note footer" id="footer"></p>
+  </main>
+  <script src="/planning.js"></script>
+</body>
+</html>
