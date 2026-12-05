@@ -2,7 +2,7 @@
 (app/agents/supervisor.py), which routes between the Product Resolver, Procurement and Policy.
 
 Every number, product name and warehouse name in a reply comes from the app procedures.
-No delivery charge is shown: no real delivery rate exists yet. Nothing is ordered or reserved.
+Delivery (migration 020): own rate per supplying warehouse, home 0; final delivered price shown.
 """
 import datetime as dt
 import secrets
@@ -14,7 +14,7 @@ from common import normalize_phone, verify_pin
 import pymssql
 
 from agents.order import STATUS_TEXT, db_message
-from agents.procurement import (IST, UNIT_NAMES, format_quote, money, pack_text, plural,  # noqa: F401
+from agents.procurement import (IST, UNIT_NAMES, delivered, format_quote, money, pack_text, plural,  # noqa: F401
                                 qty_text)
 
 
@@ -114,7 +114,10 @@ class ChatService:
                         "warehouses": r["warehouses"], "parts": r["parts"], "created_at": r["created_at"],
                         "updated_at": r["updated_at"], "hold_until": r["hold_until"],
                         "closed_reason": r["closed_reason"], "can_cancel": bool(r["can_cancel"]),
-                        "invoice_href": f"/invoice/{r['order_id']}", "delivery_charge_status": "not set"})
+                        "invoice_href": f"/invoice/{r['order_id']}",
+                        "delivery_total": r.get("delivery_total"),
+                        "delivered_total": delivered(r["goods_total"], r.get("delivery_total")),
+                        "delivery_charge_status": "set" if r.get("delivery_total") is not None else "not set"})
         return out
 
     def officer_order(self, user_id, order_id):
@@ -148,6 +151,8 @@ class ChatService:
                 "product": f"{r['product']} (SKU {r['sku_code']}), {pack_text(r['uom_code'], r['pcs_per_unit'])}",
                 "warehouse": r["warehouse"], "qty": f"{qty_text(r['qty'])} {plural(unit, r['qty'])}",
                 "price": f"{money(r['unit_price'])} per {unit}", "amount": money(r["line_total"]),
+                # This warehouse's delivery charge to the officer's home warehouse ("not set" on older orders).
+                "delivery": money(r["delivery_rs"]) if r.get("delivery_rs") is not None else "not set",
                 "decision": r["decision"], "part_status": r["part_status"], "parts": r["parts"],
                 "split": r["order_type"] == "split", "closed_reason": r["closed_reason"],
                 "created": f"{(r['created_at'] + IST):%d %b %H:%M} IST",
@@ -195,6 +200,9 @@ class ChatService:
                         "officer": r["officer"], "deliver_to": r["deliver_to"],
                         "product": r["product"], "sku": r["sku_code"], "pack": pack_text(r["uom_code"], r["pcs_per_unit"]),
                         "qty": f"{qty_text(r['qty'])} {plural(unit, r['qty'])}", "goods_total": money(r["goods_total"]),
+                        "delivery": money(r["delivery_total"]) if r.get("delivery_total") is not None else "not set",
+                        "delivered_total": (money(delivered(r["goods_total"], r["delivery_total"]))
+                                            if r.get("delivery_total") is not None else None),
                         "warehouses": r["warehouses"], "parts": r["parts"], "approvals_waiting": r["approvals_waiting"],
                         "created": f"{(r['created_at'] + IST):%d %b %Y %H:%M} IST", "closed_reason": r["closed_reason"]})
         return out
