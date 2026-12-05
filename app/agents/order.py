@@ -107,6 +107,13 @@ class Order:
             return None, None
         return v.get("pending"), v.get("last_key")
 
+    def drop_pending(self, thread_id):
+        """Drop the booking or cancel waiting for yes (the officer moved on). Returns what was dropped."""
+        pending, _ = self.pending(thread_id)
+        if pending:
+            self.graph.update_state({"configurable": {"thread_id": thread_id}}, {"pending": None})
+        return pending
+
     def turn(self, thread_id, message, user_id, quote):
         out = self.graph.invoke({"message": message, "user_id": user_id, "quote": quote},
                                 config={"configurable": {"thread_id": thread_id}})
@@ -146,8 +153,15 @@ class Order:
                 "value": value}
 
     @staticmethod
-    def _reply(text, kind="order", choices=(), links=()):
-        return {"kind": kind, "text": text, "choices": list(choices), "links": list(links), "resolution": None}
+    def _reply(text, kind="order", choices=(), links=(), card=None):
+        out = {"kind": kind, "text": text, "choices": list(choices), "links": list(links), "resolution": None}
+        if card:
+            out["card"] = card      # the same facts as the text, structured for the web app
+        return out
+
+    @staticmethod
+    def _error(code, text):
+        return Order._reply(text, card={"type": "error", "code": code})
 
     # ---- booking
 
@@ -155,11 +169,13 @@ class Order:
         q, pick = s.get("quote"), s.get("value")
         if not q or not q.get("quote_id"):
             return {"pending": None, "reply": self._reply(
+                card={"type": "error", "code": "no_quote"}, text=
                 "There is no quote to book from yet. Tell me the product and quantity first; then say "
                 "\"book option 1\".")}
         if q["expires_at"] <= dt.datetime.now(dt.timezone.utc).replace(tzinfo=None):
             return {"pending": None, "reply": self._reply(
-                f"The quote for {q['product']} has expired. Ask for it again to get a fresh quote, then book.")}
+                f"The quote for {q['product']} has expired. Ask for it again to get a fresh quote, then book.",
+                card={"type": "error", "code": "quote_expired", "product": q["product"]})}
         unit = UNIT_NAMES.get(q["uom_code"], q["uom_code"])
         hold = self._hold_hours()
         hold_text = (f"The stock will be held for {hold} hours for the warehouse manager's approval."
@@ -188,7 +204,13 @@ class Order:
                     f"{money(chosen['goods_total'])}. Delivery charge not set. {hold_text}\nReply yes to book, or no.")
             pending = {"kind": "book", "quote_id": q["quote_id"], "option_no": chosen["option_no"], "parts": None,
                        "request_key": str(uuid.uuid4())}
-            return {"pending": pending, "reply": self._reply(text, choices=["Yes", "No"])}
+            card = {"type": "confirm", "action": "book", "quote_id": q["quote_id"], "order_type": "single",
+                    "product": q["product"], "sku": q["sku_code"], "uom_code": q["uom_code"],
+                    "pcs_per_unit": q["pcs_per_unit"], "qty": q["qty"], "goods_total": chosen["goods_total"],
+                    "hold_hours": hold, "expires_at": q["expires_at"],
+                    "parts": [{"warehouse": chosen["warehouse"], "is_home": chosen["is_home"], "qty": q["qty"],
+                               "unit_price": chosen["unit_price"], "goods_total": chosen["goods_total"]}]}
+            return {"pending": pending, "reply": self._reply(text, choices=["Yes", "No"], card=card)}
         parts = q.get("split_parts") or []
         covered = sum(Decimal(p["qty"]) for p in parts)
         if q["status"] in ("no_single_warehouse", "outside_policy") and parts and covered == Decimal(q["qty"]):
@@ -206,7 +228,13 @@ class Order:
                        "parts": [{"warehouse_id": p["warehouse_id"], "qty": float(p["qty"]),
                                   "unit_price": float(p["unit_price"])} for p in parts],
                        "request_key": str(uuid.uuid4())}
-            return {"pending": pending, "reply": self._reply(text, choices=["Yes", "No"])}
+            card = {"type": "confirm", "action": "book", "quote_id": q["quote_id"], "order_type": "split",
+                    "product": q["product"], "sku": q["sku_code"], "uom_code": q["uom_code"],
+                    "pcs_per_unit": q["pcs_per_unit"], "qty": q["qty"], "goods_total": total,
+                    "hold_hours": hold, "expires_at": q["expires_at"],
+                    "parts": [{"warehouse": p["warehouse"], "is_home": p["is_home"], "qty": p["qty"],
+                               "unit_price": p["unit_price"], "goods_total": p["goods_total"]} for p in parts]}
+            return {"pending": pending, "reply": self._reply(text, choices=["Yes", "No"], card=card)}
         return {"pending": None, "reply": self._reply("There is nothing in the last quote that can be booked "
                                                       "in full. Ask for another product or quantity.")}
 
@@ -228,11 +256,11 @@ class Order:
         if s.get("value") == "repeat" or not pending:
             key = s.get("last_key")
             if not key:
-                return {"reply": self._reply("There is nothing waiting for your yes.")}
+                return {"reply": self._error("nothing_pending", "There is nothing waiting for your yes.")}
             try:
                 r = self.repo.order_place(s["user_id"], key, (s.get("quote") or {}).get("quote_id") or 0)
             except pymssql.Error as e:
-                return {"reply": self._reply(db_message(e) or "Nothing new was booked.")}
+                return {"reply": self._error("db", db_message(e) or "Nothing new was booked.")}
             return {"reply": self._booked_text(r["order_id"], s["user_id"], again=True)}
         try:
             r = self.repo.order_place(s["user_id"], pending["request_key"], pending["quote_id"], pending["option_no"],
@@ -244,7 +272,9 @@ class Order:
                    50712: "That quote has already been booked. Nothing new was booked.",
                    50713: "Prices or the allowed area changed since the quote, so nothing was booked. Ask again for "
                           "a fresh quote."}.get(code) or db_message(e) or "Sorry, the booking failed. Nothing was booked."
-            return {"pending": None, "reply": self._reply(msg)}
+            name = {50711: "quote_expired", 50712: "already_booked", 50713: "quote_changed",
+                    50714: "not_enough_stock"}.get(code, "booking_failed")
+            return {"pending": None, "reply": self._error(name, msg)}
         return {"pending": None, "last_key": pending["request_key"], "last_order_id": r["order_id"],
                 "reply": self._booked_text(r["order_id"], s["user_id"], again=bool(r["already_booked"]))}
 
@@ -260,7 +290,25 @@ class Order:
             text += (f" Waiting for approval from {approvers}. Stock is held until "
                      f"{(h['hold_until'] + IST):%d %b %H:%M} IST; without approval by then it is released.")
         return self._reply(text, links=[{"text": f"Proforma invoice {h['invoice_no']}",
-                                         "href": f"{self.base_url}/invoice/{order_id}"}])
+                                         "href": f"{self.base_url}/invoice/{order_id}"}],
+                           card={"type": "order", "event": "already_booked" if again else "booked",
+                                 "order": self.order_card(h, parts)})
+
+    @staticmethod
+    def order_card(h, parts):
+        """One order, structured: the officer's view. Fields are listed one by one (no floor price)."""
+        return {"order_id": h["order_id"], "invoice_no": h["invoice_no"], "status": h["status"],
+                "status_text": STATUS_TEXT[h["status"]], "order_type": h["order_type"], "product": h["product"],
+                "sku": h["sku_code"], "uom_code": h["uom_code"], "pcs_per_unit": h["pcs_per_unit"], "qty": h["qty"],
+                "goods_total": h["goods_total"], "created_at": h["created_at"], "hold_until": h["hold_until"],
+                "closed_reason": h["closed_reason"], "home_warehouse": h["home_warehouse"],
+                "can_cancel": h["status"] in CANCELLABLE and not any(
+                    p["part_status"] in ("dispatched", "delivered") for p in parts),
+                "invoice_href": f"/invoice/{h['order_id']}",
+                "parts": [{"part_no": p["part_no"], "warehouse": p["warehouse"], "district": p["district"],
+                           "state": p["state"], "qty": p["qty"], "unit_price": p["unit_price"],
+                           "line_total": p["line_total"], "decision": p["decision"], "part_status": p["part_status"],
+                           "approver": p["incharge_name"], "reason": p["reason"]} for p in parts]}
 
     # ---- cancel
 
@@ -273,25 +321,30 @@ class Order:
             h, _ = self.repo.order_get(n, s["user_id"])
             target = h if h else None
         if not target:
-            return {"pending": None, "reply": self._reply(
+            return {"pending": None, "reply": self._error("order_not_found" if n else "nothing_to_cancel",
                 f"I can't find order #{n} for you." if n else "You have no order that can be cancelled.")}
         if target["status"] not in CANCELLABLE:
-            return {"pending": None, "reply": self._reply(
+            return {"pending": None, "reply": self._error("cannot_cancel",
                 f"Order #{target['order_id']} can't be cancelled: it is {STATUS_TEXT[target['status']]}.")}
         unit = UNIT_NAMES.get(target["uom_code"], target["uom_code"])
         return {"pending": {"kind": "cancel", "order_id": target["order_id"]}, "reply": self._reply(
             f"Cancel order #{target['order_id']} ({qty_text(target['qty'])} {plural(unit, target['qty'])} of "
             f"{target['product']}, {STATUS_TEXT[target['status']]})? The held stock will be released. "
-            "Reply yes to cancel, or no.", choices=["Yes", "No"])}
+            "Reply yes to cancel, or no.", choices=["Yes", "No"],
+            card={"type": "confirm", "action": "cancel", "order_id": target["order_id"], "product": target["product"],
+                  "uom_code": target["uom_code"], "qty": target["qty"], "status": target["status"],
+                  "status_text": STATUS_TEXT[target["status"]]})}
 
     def _cancel(self, s):
         pending = s.get("pending") or {}
         try:
             self.repo.order_cancel(s["user_id"], pending["order_id"])
         except pymssql.Error as e:
-            return {"pending": None, "reply": self._reply(db_message(e) or "Sorry, the order could not be cancelled.")}
+            return {"pending": None, "reply": self._error("cancel_failed",
+                                                          db_message(e) or "Sorry, the order could not be cancelled.")}
         return {"pending": None, "reply": self._reply(
-            f"Order #{pending['order_id']} is cancelled and its stock released.")}
+            f"Order #{pending['order_id']} is cancelled and its stock released.",
+            card={"type": "cancelled", "order_id": pending["order_id"]})}
 
     # ---- status
 
@@ -300,7 +353,7 @@ class Order:
         if n:
             h, parts = self.repo.order_get(n, s["user_id"])
             if not h:
-                return {"reply": self._reply(f"I can't find order #{n} for you.")}
+                return {"reply": self._error("order_not_found", f"I can't find order #{n} for you.")}
             unit = UNIT_NAMES.get(h["uom_code"], h["uom_code"])
             lines = [f"Order #{n} ({h['invoice_no']}): {qty_text(h['qty'])} {plural(unit, h['qty'])} of {h['product']}, "
                      f"goods total {money(h['goods_total'])}. Status: {STATUS_TEXT[h['status']]}."]
@@ -315,7 +368,8 @@ class Order:
             if h["status"] == "pending_approval":
                 lines.append(f"Stock held until {(h['hold_until'] + IST):%d %b %H:%M} IST.")
             return {"reply": self._reply("\n".join(lines), links=[{"text": f"Proforma invoice {h['invoice_no']}",
-                                                                    "href": f"{self.base_url}/invoice/{n}"}])}
+                                                                    "href": f"{self.base_url}/invoice/{n}"}],
+                                         card={"type": "order", "event": "status", "order": self.order_card(h, parts)})}
         orders = self.repo.order_list(s["user_id"])
         if not orders:
             return {"reply": self._reply("You have no orders yet.")}
@@ -325,13 +379,13 @@ class Order:
             lines.append(f"#{o['order_id']} ({o['invoice_no']}): {qty_text(o['qty'])} {plural(unit, o['qty'])} of "
                          f"{o['product']}, {money(o['goods_total'])}, {STATUS_TEXT[o['status']]}.")
         lines.append("Say \"order 12 status\" for one order's details.")
-        return {"reply": self._reply("\n".join(lines))}
+        return {"reply": self._reply("\n".join(lines), card={"type": "orders_link"})}
 
     # ---- anything else about orders
 
     def _explain(self, s):
         if s.get("value") == "dropped":
-            return {"reply": self._reply("Okay, nothing was booked or cancelled.")}
+            return {"reply": self._reply("Okay, nothing was booked or cancelled.", card={"type": "dropped"})}
         return {"reply": self._reply(
             "To book, first ask for a product and quantity, then say \"book option 1\" (or \"book split\"), and "
             "reply yes. You can also say \"my orders\" or \"cancel order 12\".")}

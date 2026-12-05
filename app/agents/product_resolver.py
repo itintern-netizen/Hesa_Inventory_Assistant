@@ -171,6 +171,16 @@ class ProductResolver:
         reply["trace"] = out.get("trace", [])
         return reply
 
+    def drop_yes_no_question(self, thread_id):
+        """A newer question (a booking or cancel waiting for yes) replaces "is this the product?",
+        so a later yes can only answer the newest question."""
+        config = {"configurable": {"thread_id": thread_id}}
+        try:
+            if (self.graph.get_state(config).values or {}).get("stage") == "confirm_product":
+                self.graph.update_state(config, self._cleared())
+        except Exception:
+            pass
+
     # ------------------------------------------------------------------ graph
 
     def _build(self):
@@ -377,6 +387,7 @@ class ProductResolver:
             trace.append({"step": "decide", "decision": "confirm_one"})
             return {"trace": trace, "stage": "confirm_product", "candidates": [ranked[0]], "reply": {
                 "kind": "question", "choices": ["Yes", "No"],
+                "options": {"ask": "confirm", "product": ranked[0]["name"], "sku": ranked[0]["sku_code"]},
                 "text": f"Did you mean {ranked[0]['name']} (SKU {ranked[0]['sku_code']})? Reply yes or no."}}
         trace.append({"step": "decide", "decision": "ask_list", "offered": len(ranked)})
         return {"trace": trace, "stage": "choose_product", "candidates": ranked, "reply": self._ask_product(ranked)}
@@ -407,6 +418,8 @@ class ProductResolver:
         unit = _unit(s["pack"]["uom_code"])
         return {"stage": "need_qty", "reply": {
             "kind": "question", "choices": [],
+            "options": {"ask": "qty", "product": s["product"]["name"], "sku": s["product"]["sku_code"],
+                        "pack": pack_label(s["pack"]["uom_code"], s["pack"]["pcs_per_unit"]), "unit": unit},
             "text": f"{s['product']['name']}, {pack_label(s['pack']['uom_code'], s['pack']['pcs_per_unit'])}. "
                     f"How many {_plural(unit)} do you need?"}}
 
@@ -425,14 +438,20 @@ class ProductResolver:
         lines = [f"{i}. {p['name']} (SKU {p['sku_code']})" for i, p in enumerate(products, 1)]
         head = (prefix + " " if prefix else "") + "These products match. Which one do you mean? Reply with the number."
         return {"kind": "question", "text": head + "\n" + "\n".join(lines),
-                "choices": [str(i) for i in range(1, len(lines) + 1)]}
+                "choices": [str(i) for i in range(1, len(lines) + 1)],
+                "options": {"ask": "product", "items": [{"n": i, "product": p["name"], "sku": p["sku_code"]}
+                                                        for i, p in enumerate(products, 1)]}}
 
     def _ask_pack(self, product, packs, prefix=""):
         lines = [f"{i}. {pack_label(p['uom_code'], p['pcs_per_unit'])}: {_n(p['home_sellable_qty'] or 0)} at your "
                  f"home warehouse, {_n(p['total_sellable_qty'])} across all warehouses" for i, p in enumerate(packs, 1)]
         head = (prefix + " " if prefix else "") + f"{product['name']} comes in more than one pack. Which one? Reply with the number."
         return {"kind": "question", "text": head + "\n" + "\n".join(lines),
-                "choices": [str(i) for i in range(1, len(lines) + 1)]}
+                "choices": [str(i) for i in range(1, len(lines) + 1)],
+                "options": {"ask": "pack", "product": product["name"], "sku": product["sku_code"],
+                            "items": [{"n": i, "pack": pack_label(p["uom_code"], p["pcs_per_unit"]),
+                                       "home_qty": p["home_sellable_qty"] or 0, "total_qty": p["total_sellable_qty"]}
+                                      for i, p in enumerate(packs, 1)]}}
 
     @staticmethod
     def _help():
@@ -449,6 +468,7 @@ class ProductResolver:
         if stage == "confirm_product":
             c = s["candidates"][0]
             return {"kind": "question", "choices": ["Yes", "No"],
+                    "options": {"ask": "confirm", "product": c["name"], "sku": c["sku_code"]},
                     "text": f"Did you mean {c['name']} (SKU {c['sku_code']})? Reply yes or no."}
         if stage == "need_qty":
             return {"kind": "question", "choices": [], "text": "How many do you need? Reply with a number."}
