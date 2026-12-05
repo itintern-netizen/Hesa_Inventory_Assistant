@@ -52,6 +52,12 @@ def validate(raw, message):
         code = UNIT_WORDS.get(unit.strip().lower())
         if code and code in units_in(message):
             out["unit"] = code
+    if out["unit"] is None and out["quantity"] is not None and quantity_before_unit(message) == out["quantity"]:
+        # The model left the unit out, but the officer's own words have "<quantity> <unit word>"
+        # ("10 pieces"): use that unit, so the number is never read in another pack.
+        codes = units_in(message) - {"kg"}
+        if len(codes) == 1:
+            out["unit"] = codes.pop()
 
     pack = data.get("pack_size")
     if isinstance(pack, str):
