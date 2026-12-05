@@ -24,6 +24,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 
 import matcher
+import product_vectors
 from extraction import message_product, parse_json, validate
 from text import FILLER, NUMBER_WORDS, UNIT_WORDS, normalize
 
@@ -111,6 +112,13 @@ def _plural(unit, n=2):
     return unit if n == 1 or unit.endswith("s") else unit + "es" if unit.endswith("x") else unit + "s"
 
 
+def total_pieces(uom, pcs, qty):
+    """Pieces in qty units of a pack ("10 boxes of 576" -> 5760), or None for loose pieces / no pack size."""
+    if qty is None or uom == "pcs" or not pcs or Decimal(pcs) <= 0:
+        return None
+    return Decimal(pcs) * Decimal(qty)
+
+
 def _has_product_words(text):
     """True if the text has a word that could name a product (not just yes/no, choice or quantity words)."""
     return any(not t.replace(".", "").isdigit() and t not in YES | NO | RESET | QTY_WORDS | set(ORDINALS) | LAST
@@ -147,6 +155,10 @@ def follow_up(message, stage, offered):
     if not rest and len(numbers) == 1:
         v = int(numbers[0]) if numbers[0].isdigit() else NUMBER_WORDS[numbers[0]]
         if v > 0:
+            units = {UNIT_WORDS[t] for t in toks if t in UNIT_WORDS}
+            if len(units) == 1:
+                # "10 pieces" / "8 boxes": the unit counts too, so 10 pieces is never read as 10 boxes.
+                return "set_details", {"qty": v, "unit": units.pop()}
             return "set_quantity", v
     return None, None
 
@@ -233,6 +245,8 @@ class ProductResolver:
                 upd["choice"] = value
             if intent == "set_quantity":
                 upd["qty"] = value
+            if intent == "set_details":
+                upd["qty"], upd["unit"] = value["qty"], value["unit"]
             if intent == "reset":
                 upd.update(self._cleared())
                 upd["reply"] = {"kind": "help", "text": "Okay, starting over. " + self._help()["text"], "choices": []}
@@ -300,7 +314,12 @@ class ProductResolver:
             return {**self._cleared(), "reply": {"kind": "help", "choices": [],
                     "text": "Okay. Please type the product name again, or its SKU."}}
         if intent == "set_details" and s.get("product"):
+            pk = s.get("pack")
+            if pk and (not s.get("unit") or s["unit"] == pk["uom_code"]) and not s.get("pack_size"):
+                return {}                            # same unit as the chosen pack: only the quantity changes
             return {"pack": None, "packs": []}       # unit or pack changed: choose the pack again
+        if intent == "set_details":
+            intent = "set_quantity"                  # no product yet: same as a bare quantity
         if intent == "set_quantity":
             if s.get("product"):
                 return {}
@@ -337,8 +356,20 @@ class ProductResolver:
                         h.exact = h.near = False
                     found.append(h)
         found.sort(key=lambda h: (not h.exact, not h.full, -h.score))
+        # No exact word match: add the nearest GJ/MP catalog products by embedding (only once the
+        # vectors are built; app/product_vectors.py). Never exact, so always shown to confirm.
+        by_vector = []
+        if not any(h.exact for h in found):
+            longest = max(s["terms"], key=lambda t: len(normalize(t)))
+            for score, p in product_vectors.nearest(longest, index):
+                if p["product_id"] not in seen:
+                    seen.add(p["product_id"])
+                    by_vector.append(matcher.Hit(p, False, False, score, False, "embedding"))
+            if by_vector:
+                full = [h for h in found if h.full]
+                found = full + by_vector + [h for h in found if not h.full]
         trace.append({"step": "search", "terms": s["terms"], "found": len(found),
-                      "exact": sum(h.exact for h in found)})
+                      "exact": sum(h.exact for h in found), "by_embedding": len(by_vector)})
         if not found:
             text = (f"I couldn't find a product matching \"{s['terms'][0]}\" by name, alias or SKU. "
                     "Please check the name, or give the SKU.")
@@ -407,7 +438,15 @@ class ProductResolver:
                     "text": f"{product['name']} (SKU {product['sku_code']}) has no stock record in any warehouse."}}
         options = packs
         if s.get("unit"):
-            options = [p for p in options if p["uom_code"] == s["unit"]] or options
+            same = [p for p in options if p["uom_code"] == s["unit"]]
+            if not same:
+                # e.g. "10 pieces" but only boxes of 576: never read 10 as 10 boxes. Ask for the pack,
+                # then how many of it.
+                word = _unit(s["unit"])
+                note = f"{product['name']} is not sold per {word}."
+                return {"stage": "choose_pack", "packs": options, "qty": None, "unit": None,
+                        "reply": self._ask_pack(product, options, prefix=note)}
+            options = same
         if s.get("pack_size"):
             options = [p for p in options if Decimal(p["pcs_per_unit"]) == Decimal(str(s["pack_size"]))] or options
         if len(options) == 1:
@@ -428,8 +467,10 @@ class ProductResolver:
         res = {"product_id": p["product_id"], "sku_code": p["sku_code"], "product": p["name"],
                "uom_code": pk["uom_code"], "pcs_per_unit": pk["pcs_per_unit"], "qty": s["qty"]}
         unit = _unit(pk["uom_code"])
+        pieces = total_pieces(pk["uom_code"], pk["pcs_per_unit"], s["qty"])
         text = (f"Resolved: {p['name']} (SKU {p['sku_code']}), {pack_label(pk['uom_code'], pk['pcs_per_unit'])}, "
-                f"quantity {s['qty']} {_plural(unit, s['qty'])}.")
+                f"quantity {s['qty']} {_plural(unit, s['qty'])}"
+                + (f" ({_n(pieces)} pieces)" if pieces is not None else "") + ".")
         return {"stage": "resolved", "reply": {"kind": "resolved", "text": text, "choices": [], "resolution": res}}
 
     # ---- questions
@@ -445,10 +486,12 @@ class ProductResolver:
     def _ask_pack(self, product, packs, prefix=""):
         lines = [f"{i}. {pack_label(p['uom_code'], p['pcs_per_unit'])}: {_n(p['home_sellable_qty'] or 0)} at your "
                  f"home warehouse, {_n(p['total_sellable_qty'])} across all warehouses" for i, p in enumerate(packs, 1)]
-        head = (prefix + " " if prefix else "") + f"{product['name']} comes in more than one pack. Which one? Reply with the number."
+        ask = ("comes in more than one pack. Which one? Reply with the number." if len(packs) > 1
+               else "comes in this pack. Reply 1 to choose it, then say how many.")
+        head = (prefix + " " if prefix else "") + f"{product['name']} {ask}"
         return {"kind": "question", "text": head + "\n" + "\n".join(lines),
                 "choices": [str(i) for i in range(1, len(lines) + 1)],
-                "options": {"ask": "pack", "product": product["name"], "sku": product["sku_code"],
+                "options": {"ask": "pack", "product": product["name"], "sku": product["sku_code"], "note": prefix or None,
                             "items": [{"n": i, "pack": pack_label(p["uom_code"], p["pcs_per_unit"]),
                                        "home_qty": p["home_sellable_qty"] or 0, "total_qty": p["total_sellable_qty"]}
                                       for i, p in enumerate(packs, 1)]}}
