@@ -25,6 +25,7 @@ import config  # noqa: E402
 from common import connect, hash_pin  # noqa: E402
 from conftest import Db, ceil_paise, km  # noqa: E402
 from agents.product_resolver import ProductResolver  # noqa: E402
+from agents.supervisor import Supervisor  # noqa: E402
 from eval_resolver import drive  # noqa: E402
 from models import make_chat_model  # noqa: E402
 from repo import Repo  # noqa: E402
@@ -194,7 +195,7 @@ def main():
 
         repo = Repo(as_app)
         agent = ProductResolver(repo, make_chat_model(json_output=True))
-        svc = ChatService(repo, agent)
+        svc = ChatService(repo, Supervisor(repo, agent.model, agent))
         session, msg = svc.sign_in(PHONE, PIN)
         assert session, msg
         assert svc.sign_in(PHONE, "000000")[0] is None
