@@ -1,41 +1,49 @@
 """The one place that creates chat models. Everything else asks for a LangChain chat model here
 and never imports a provider library or names a model.
 
-Provider, model, base URL and key come from config (.env):
+All models are Gemini (LOGIC_MODEL in .env, default gemini-3.5-flash-lite), called with the
+official google-genai SDK and a Google AI Studio key (GEMINI_API_KEY). No Vertex, no Ollama.
+GeminiChatModel is a LangChain BaseChatModel, so the agents keep calling model.invoke(messages).
 
-  LLM_PROVIDER=openai_compatible   any OpenAI-compatible server, e.g. Ollama at <host>:11434/v1
-                                   package: langchain-openai (installed)
-  LLM_PROVIDER=ollama              Ollama's native API, LLM_BASE_URL=http://<host>:11434
-                                   package: langchain-ollama (not installed)
-  LLM_PROVIDER=google_genai        Gemini, LLM_API_KEY=<key>, LLM_BASE_URL unused
-                                   package: langchain-google-genai (not installed)
-
-Switching to Gemini later: install langchain-google-genai, then set LLM_PROVIDER, LLM_MODEL
-and LLM_API_KEY. No code changes.
+Without a key the app still starts: invoke() raises GeminiKeyMissing, and the agents already fall
+back without guessing (the Supervisor routes to the Product Resolver, which uses the product search).
 """
+from typing import Any
+
 from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
 
 import config
+import gemini
 
-PROVIDERS = ("openai_compatible", "ollama", "google_genai")
+
+class GeminiChatModel(BaseChatModel):
+    model: str
+    temperature: float | None = None
+    json_output: bool = False
+
+    @property
+    def _llm_type(self) -> str:
+        return "google-genai"
+
+    def _generate(self, messages: list[BaseMessage], stop: list[str] | None = None, run_manager: Any = None,
+                  **kwargs: Any) -> ChatResult:
+        from google.genai import types
+        system = "\n\n".join(str(m.content) for m in messages if isinstance(m, SystemMessage)) or None
+        contents = [types.Content(role="model" if isinstance(m, AIMessage) else "user",
+                                  parts=[types.Part(text=str(m.content))])
+                    for m in messages if not isinstance(m, SystemMessage)]
+        if not contents:
+            contents = [types.Content(role="user", parts=[types.Part(text="Answer now.")])]
+        cfg = types.GenerateContentConfig(
+            system_instruction=system, temperature=self.temperature, stop_sequences=stop,
+            response_mime_type="application/json" if self.json_output else None)
+        resp = gemini.client().models.generate_content(model=self.model, contents=contents, config=cfg)
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content=resp.text or ""))])
 
 
 def make_chat_model(settings=None, *, json_output=False) -> BaseChatModel:
-    """A chat model for the configured provider. json_output asks the provider for a JSON object
-    reply in its own way; callers still validate whatever comes back."""
+    """A Gemini chat model. json_output asks for a JSON reply; callers still validate it."""
     s = settings or config.load()
-    if s.llm_provider == "openai_compatible":
-        from langchain_openai import ChatOpenAI
-        model = ChatOpenAI(model=s.llm_model, base_url=s.llm_base_url, api_key=s.llm_api_key or "none",
-                           temperature=s.llm_temperature, timeout=s.llm_timeout, max_retries=1)
-        return model.bind(response_format={"type": "json_object"}) if json_output else model
-    if s.llm_provider == "ollama":
-        from langchain_ollama import ChatOllama
-        return ChatOllama(model=s.llm_model, base_url=s.llm_base_url, temperature=s.llm_temperature,
-                          format="json" if json_output else None)
-    if s.llm_provider == "google_genai":
-        from langchain_google_genai import ChatGoogleGenerativeAI
-        extra = {"response_mime_type": "application/json"} if json_output else {}
-        return ChatGoogleGenerativeAI(model=s.llm_model, google_api_key=s.llm_api_key,
-                                      temperature=s.llm_temperature, timeout=s.llm_timeout, **extra)
-    raise SystemExit(f"Unknown LLM_PROVIDER {s.llm_provider!r}; use one of {', '.join(PROVIDERS)}.")
+    return GeminiChatModel(model=s.llm_model, temperature=s.llm_temperature, json_output=json_output)
