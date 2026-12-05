@@ -193,3 +193,37 @@ Applies to goods-only chat quotes (`app.usp_quote_goods`, migration 011). TEST-r
   - `tests/test_product_resolver.py`: graph rules with a scripted model.
   - `tests/eval_resolver.py`: 36 real conversations, per model.
   - `tests/eval_chat.py`: end-to-end with quotes, rolled back.
+
+### Agents 2-4: Procurement, Supervisor, Policy (built 2026-12-05; ordering still not built)
+- **Flow:** chat page → `ChatService` → **Supervisor** (`app/agents/supervisor.py`, LangGraph) → Product Resolver → **Procurement** and **Policy** in parallel → Policy review → one reply. The page shows which agents ran and how long each took ("Agents: Supervisor 0.13s → Product Resolver 0.69s → Procurement 0.01s ∥ Policy 0.00s").
+- **Supervisor:** fixed rules first (follow-ups to an open question go to the Resolver; order wording like "place/confirm the order", "order kar do", "book it" is refused; greetings get help). Otherwise the model picks a route only (product / order / greeting / other). "other" is refused only if the product search also finds nothing. Model failure → Resolver. The model never writes reply text. Officer id and home state come from the session. Context (last product, quote status) is kept per chat by the checkpointer.
+- **Procurement** (`app/agents/procurement.py`, no model): `app.usp_quote_goods` (now applies the area limits) and, when no single warehouse in the area has the full quantity, `app.usp_split_goods` (nearest first, home first, nothing saved or reserved). Delivery "not set". Floor never returned or shown; split prices also checked against the floor in SQL. Quote text formatting moved here from `service.py` (re-exported there).
+- **Policy** (`app/agents/policy.py`, no model): reads `app.usp_policy_get` on every request. Unset settings are listed as "not configured" and never block. Approval is reported only when `approval_limit_rs` is set. `min_order_qty` and `allow_interstate_transfer = false` are flagged, not enforced (nothing is ordered yet).
+- **Settings (migration 013):** `dbo.policy_rule` is now one row per setting; history in `dbo.policy_rule_history` (also for direct UPDATEs, by trigger); deletes blocked; validation in `dbo.usp_policy_set`; `wh_app` can read only. State codes in `dbo.state_code` (AP, GJ, KA, MP, OD, TG, TN). Admin: `db/policy.py list | set KEY VALUE [--reason ..] | set KEY --unset | history [KEY]`.
+  - Set: `max_delivery_km = 300` (straight line), `enabled_states = GJ,MP`, `quote_valid_minutes = 15` (required; also used by TEST-rate quotes).
+  - Unset: `min_order_qty`, `approval_limit_rs`, `delivery_time_days`, `allow_interstate_transfer`.
+  - New quote status `outside_policy`: only warehouses outside the area hold the full quantity. Area limits apply to goods-only quotes; TEST-rate quotes ignore them.
+  - The old `dbo.policy_rule` (per product, empty, unused) was dropped. Backup before 013: `backups/inventory_pre013_20261205T162756Z.bak`.
+- **Tests:** `tests/test_policy_db.py` (settings, permissions, area limits, split; rolled back), `tests/test_agents.py` (routing, parallel run, refusals, identity, policy rules; scripted model). `tests/eval_chat.py` now builds the Supervisor, but its reference model doesn't apply the area limits yet. Not run since 013.
+
+### Stock dates, orders, aged stock, demand planning (built 2026-12-05; replaces earlier notes on these)
+- **Backups (verified with RESTORE VERIFYONLY, `db/backup.py LABEL`):** `backups/inventory_pre014_20261205T165429Z.bak`, `..._pre015_20261205T165713Z.bak`, `..._pre016_20261205T170146Z.bak`, `..._pre017_20261205T170428Z.bak`.
+- **014 stock dates:** `stock_lot.received_date_source` ('TEST' generated; 'report'/'manual' reserved for real dates). `db/generate_received_dates.py [--apply] [--seed 20261204]` regenerates only NULL or 'TEST' dates: 2,178 lots within 90 days of the snapshot, 103 lots 91-180 days. Quantities and values untouched.
+- **015/016 orders:** extends `sales_order`, `order_item` (one line per supplying warehouse), `order_allocation`, `approval` (one per supplying warehouse), `stock_movement.order_id`. Statuses pending_approval → ready_for_delivery → dispatched → delivered; closed: cancelled, rejected, expired.
+  - `app.usp_order_place` re-checks quote expiry, price (≥ floor; split prices must equal current prices) and sellable stock under UPDLOCK/HOLDLOCK. It reserves every part or none. `request_key` makes a repeated yes return the same order; one order per quote.
+  - Reject / officer cancel (before dispatch) / no decision within `order_hold_hours` (24) release the stock. Expiry runs before every order action; also `db/orders_release_due.py`.
+  - Dispatch lowers on_hand and reserved together.
+  - TEST manager logins: one per warehouse ("TEST Manager <incharge_name> (<warehouse>)", phone +9150000NNNNN, NNNNN = warehouse id), linked by `warehouse.incharge_user_id`. PINs: `db/set_manager_pin.py --warehouse N` (hidden prompt). Officer sign-in now refuses non-officers.
+  - Order agent `app/agents/order.py` (LangGraph, no model): "book option N" / "book home" / "book split" → summary → yes. Also "my orders", "order N status", "cancel order N" → yes.
+  - Pages: `/manager` (approve / reject / dispatch / delivered), `/invoice/{id}` ("PROFORMA - NOT A TAX INVOICE", no GSTIN/HSN/tax, delivery charge not set; the officer or a supplying warehouse's manager only).
+  - Note: real officers' orders are approved by TEST manager logins until real managers exist.
+- **017 aged stock / demand:** settings `aged_stock_days` = 90, `demand_horizon_days` = 7. `dbo.fn_priced_all` now holds the selling-price rule (`fn_priced_lots` reads it).
+  - `app.usp_aged_stock`: value at selling price, highest first.
+  - `dbo.demand_history` (source 'generated'): `db/generate_demand.py [--apply] [--seed 20261205]`, 98,460 daily rows for 1,094 GJ/MP lots, 2026-09-06 to 2026-12-04.
+  - Planning agents `app/agents/planning.py` (LangGraph, no model):
+    - expected demand = average daily demand × horizon;
+    - sources: same pack, enabled states, ≤ max_delivery_km, aged first then nearest;
+    - a source gives only sellable (net of open-order reservations) minus its own expected demand;
+    - split across sources; transfer cost not set; nothing saved or moved.
+  - Page `/planning` (sign-in as officer or manager), chat "aged stock" / "shortages", command `.venv/bin/python app/run_planning.py [--warehouse N]`. Footer "Based on generated demand and stock dates".
+- **Tests:** `tests/test_orders_db.py`, `tests/test_orders_concurrency.py` (committed rows, deleted after), `tests/test_planning.py`, plus order and planning cases in `tests/test_agents.py`.
