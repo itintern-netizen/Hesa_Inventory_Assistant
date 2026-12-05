@@ -55,6 +55,8 @@ export type HoOrder = {
   pack: string;
   qty: string;
   goods_total: string;
+  delivery?: string; // delivery total, or "not set" on older orders
+  delivered_total?: string | null;
   warehouses: string;
   parts: number;
   approvals_waiting: number;
