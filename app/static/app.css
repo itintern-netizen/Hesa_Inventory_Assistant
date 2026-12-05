@@ -19,3 +19,20 @@ form#send input { flex: 1; }
 .note { font-size: .8rem; color: #5b6475; }
 #login-msg { color: #b00020; min-height: 1.2em; margin: 0; }
 .msg.resolved { align-self: flex-start; background: #e6f4ea; border: 1px solid #9ccc9f; font-size: .9rem; }
+.msg.agents { align-self: flex-start; background: transparent; color: #5b6475; font-size: .78rem; padding: 0 .75rem; }
+.msg.link { align-self: flex-start; padding: 0 .75rem; }
+.order { background: #fff; border-radius: 8px; padding: .75rem 1rem; margin-bottom: .75rem; border-left: 4px solid #c4c9d4; }
+.order.pending_approval { border-left-color: #e0a100; }
+.order.ready_for_delivery { border-left-color: #2e7d32; }
+.order h3 { margin: 0 0 .3rem; font-size: 1rem; }
+.order p { margin: .2rem 0; }
+.actions { display: flex; gap: .4rem; margin-top: .5rem; flex-wrap: wrap; }
+button.reject { background: #b00020; border-color: #b00020; }
+body.invoice main { background: #fff; padding: 1rem 1.5rem; }
+table { border-collapse: collapse; width: 100%; font-size: .9rem; }
+th, td { border: 1px solid #d5d9e0; padding: .35rem .5rem; text-align: left; vertical-align: top; }
+td.num { text-align: right; white-space: nowrap; }
+main.wide { max-width: 1200px; }
+.plan-wh { background: #fff; border-radius: 8px; padding: .5rem 1rem 1rem; margin: .75rem 0; }
+.plan-wh h2 { font-size: 1.05rem; } .plan-wh h3 { font-size: .95rem; margin: .8rem 0 .3rem; }
+.footer { font-weight: 600; }
