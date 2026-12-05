@@ -37,6 +37,8 @@ class Reply:
     runs: list = field(default_factory=list)   # which agents ran this turn and how long each took
     kind: str = ""
     links: list = field(default_factory=list)   # e.g. the proforma invoice of a booked order
+    card: dict | None = None            # structured facts for the web app (app/cards.py)
+    notice: dict | None = None          # {"code", "text"}: e.g. a booking waiting for yes was dropped
 
 
 class ChatService:
@@ -58,6 +60,10 @@ class ChatService:
         are labelled TEST). The session's user is the in-charge of its warehouse."""
         return self._sign_in(phone_text, pin, "warehouse_manager")
 
+    def sign_in_head_office(self, phone_text, pin):
+        """Head office sign-in (web app /head-office). Logins are made with db/set_head_office_pin.py."""
+        return self._sign_in(phone_text, pin, "head_office")
+
     def _sign_in(self, phone_text, pin, role):
         phone = normalize_phone(phone_text)
         if not phone or not (isinstance(pin, str) and pin.isdigit() and 4 <= len(pin) <= 8):
@@ -66,8 +72,9 @@ class ChatService:
         if not officer:
             return None, "Phone number or PIN not recognised."
         if officer["role"] != role:
-            return None, ("This sign-in is for field officers. Managers use the approval page at /manager."
-                          if role == "field_officer" else "This sign-in is for warehouse managers.")
+            return None, {"field_officer": "This sign-in is for field officers. Managers use the approval page at /manager.",
+                          "warehouse_manager": "This sign-in is for warehouse managers.",
+                          "head_office": "This sign-in is for head office."}[role]
         if officer["is_test"] and role == "field_officer":
             return None, "TEST officers cannot use this app."
         if officer["pin_hash"] is None:
@@ -91,7 +98,42 @@ class ChatService:
         s.last_seen = time.time()
         out = self.supervisor.turn(s.thread_id, message, s.user_id, s.home_state, s.home_warehouse_id)
         return Reply(out["text"], choices=out.get("choices") or [], resolved=out.get("resolution"),
-                     runs=out.get("runs", []), kind=out.get("kind", ""), links=out.get("links") or [])
+                     runs=out.get("runs", []), kind=out.get("kind", ""), links=out.get("links") or [],
+                     card=out.get("card"), notice=out.get("notice"))
+
+    # ---------------------------------------------------------------- officer orders (web app)
+
+    def officer_orders(self, user_id):
+        out = []
+        for r in self.repo.order_history(user_id):
+            unit = UNIT_NAMES.get(r["uom_code"], r["uom_code"])
+            out.append({"order_id": r["order_id"], "invoice_no": r["invoice_no"], "status": r["status"],
+                        "status_text": STATUS_TEXT[r["status"]], "order_type": r["order_type"],
+                        "product": r["product"], "sku": r["sku_code"], "pack": pack_text(r["uom_code"], r["pcs_per_unit"]),
+                        "qty": r["qty"], "unit": unit, "units": plural(unit, r["qty"]), "goods_total": r["goods_total"],
+                        "warehouses": r["warehouses"], "parts": r["parts"], "created_at": r["created_at"],
+                        "updated_at": r["updated_at"], "hold_until": r["hold_until"],
+                        "closed_reason": r["closed_reason"], "can_cancel": bool(r["can_cancel"]),
+                        "invoice_href": f"/invoice/{r['order_id']}", "delivery_charge_status": "not set"})
+        return out
+
+    def officer_order(self, user_id, order_id):
+        from agents.order import Order
+        # usp_order_get also serves managers of supplying warehouses; here only the officer's own orders.
+        if not any(o["order_id"] == order_id for o in self.repo.order_history(user_id, 200)):
+            return None
+        h, parts = self.repo.order_get(order_id, user_id)
+        if not h:
+            return None
+        return Order.order_card(h, parts)
+
+    def officer_cancel(self, user_id, order_id):
+        """The same procedure as "cancel order N" in chat; it decides what may be cancelled."""
+        try:
+            self.repo.order_cancel(user_id, order_id)
+        except pymssql.Error as e:
+            return False, db_message(e) or "Sorry, the order could not be cancelled."
+        return True, f"Order #{order_id} is cancelled and its stock released."
 
     # ---------------------------------------------------------------- manager page
 
@@ -131,3 +173,64 @@ class ChatService:
 
     def deliver(self, manager_id, order_id):
         return self._manager_call(self.repo.order_deliver, manager_id, order_id)
+
+    # ---------------------------------------------------------------- head office (web app /head-office)
+    # Read only. Numbers come from the planning agents (plain code, migration 017 procedures) and the
+    # order procedures; no model is involved. No floor price is read or sent.
+
+    HO_STATES = ("GJ", "MP")
+
+    def head_office_warehouses(self):
+        _, warehouses, _ = self.repo.planning_inputs()
+        return sorted(({"warehouse_id": w["warehouse_id"], "name": w["name"], "state": w["state"],
+                        "state_code": w["state_code"]} for w in warehouses if w["state_code"] in self.HO_STATES),
+                      key=lambda w: (w["state_code"], w["name"]))
+
+    def head_office_orders(self, user_id, warehouse_id=None):
+        out = []
+        for r in self.repo.head_office_orders(user_id, warehouse_id):
+            unit = UNIT_NAMES.get(r["uom_code"], r["uom_code"])
+            out.append({"order_id": r["order_id"], "invoice_no": r["invoice_no"], "status": r["status"],
+                        "status_text": STATUS_TEXT[r["status"]], "order_type": r["order_type"],
+                        "officer": r["officer"], "deliver_to": r["deliver_to"],
+                        "product": r["product"], "sku": r["sku_code"], "pack": pack_text(r["uom_code"], r["pcs_per_unit"]),
+                        "qty": f"{qty_text(r['qty'])} {plural(unit, r['qty'])}", "goods_total": money(r["goods_total"]),
+                        "warehouses": r["warehouses"], "parts": r["parts"], "approvals_waiting": r["approvals_waiting"],
+                        "created": f"{(r['created_at'] + IST):%d %b %Y %H:%M} IST", "closed_reason": r["closed_reason"]})
+        return out
+
+    def head_office_overview(self, user_id, warehouse_id=None):
+        """Summary, shortages and old stock for GJ and MP, or one of their warehouses.
+        Returns None when warehouse_id is not a GJ or MP warehouse."""
+        from agents.planning import Planning
+        whs = self.head_office_warehouses()
+        allowed = {w["warehouse_id"] for w in whs}
+        if warehouse_id is not None and warehouse_id not in allowed:
+            return None
+        report = Planning(self.repo).run(warehouse_id)
+        shortages, aged = [], []
+        for w in report["warehouses"]:
+            if w["warehouse_id"] not in allowed:
+                continue
+            for x in w["shortages"]:
+                shortages.append({"warehouse_id": w["warehouse_id"], "warehouse": w["name"], "product": x["product"],
+                                  "sku": x["sku"], "pack": x["pack"], "short": x["short"], "short_qty": x["short_qty"],
+                                  "sellable": x["sellable"], "expected": x["expected"],
+                                  "sources": [{"warehouse": p["from"], "qty": p["qty_text"], "age_days": p["age_days"],
+                                               "aged": p["aged"], "distance_km": p["distance_km"]} for p in x["suggestions"]],
+                                  "uncovered": x["uncovered_text"]})
+            for x in w["aged"]:
+                aged.append({"warehouse_id": w["warehouse_id"], "warehouse": w["name"], "product": x["product"],
+                             "sku": x["sku"], "pack": x["pack"], "qty": x["qty"], "age_days": x["age_days"],
+                             "value": x["value"], "value_num": x["value_num"], "received_source": x["received_source"]})
+        shortages.sort(key=lambda x: (-x["short_qty"], x["warehouse"], x["product"]))
+        aged.sort(key=lambda x: (-x["value_num"], -(x["age_days"] or 0), x["product"]))
+        orders = self.head_office_orders(user_id, warehouse_id)
+        st = report["settings"]
+        return {"settings": {"demand_horizon_days": st.get("demand_horizon_days"), "aged_stock_days": st.get("aged_stock_days"),
+                             "as_of": st.get("as_of"), "history_days": st.get("history_days")},
+                "warehouses": whs, "warehouse_id": warehouse_id,
+                "summary": {"shortages": len(shortages), "aged": len(aged),
+                            "orders_waiting": sum(1 for o in orders if o["status"] == "pending_approval")},
+                "shortages": shortages, "aged": aged,
+                "footer": "Based on generated demand and stock dates. Suggestions only; nothing moves automatically."}
