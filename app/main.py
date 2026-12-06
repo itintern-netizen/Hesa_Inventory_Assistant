@@ -2,27 +2,34 @@
 
   .venv/bin/python app/main.py
 """
+import asyncio
 import dataclasses
+import datetime as dt
+from typing import Literal
+from contextlib import asynccontextmanager
 import secrets
 import threading
 import time
 from pathlib import Path
 
-from fastapi import FastAPI, Request, WebSocket
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi import FastAPI, Query, Request, WebSocket
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 import cards
 import config
 from agents.product_resolver import ProductResolver, pack_label
+from stock_area import AreaStock
 from agents.planning import Planning
 from agents.supervisor import Supervisor
 from invoice import render as render_invoice
 from models import make_chat_model
 from repo import Repo
 from service import ChatService
+from transfer_job import HoldReleaseJob, TransferJob
 import gemini
 from voice_call import origin_allowed, run_call
+from voice_record import CallRecord
 import voice_tools
 from voice_tools import LANGUAGE_CODES, OfficerToolset
 
@@ -37,9 +44,19 @@ HEADERS = {"Content-Security-Policy": "default-src 'self'; style-src 'self'; scr
            "Cache-Control": "no-store"}
 
 
+class CallReviewIn(BaseModel):
+    result: Literal["correct", "wrong_product", "wrong_quantity", "not_understood"] | None = None
+    noise: Literal["quiet", "noisy"] | None = None
+
+
 class LoginIn(BaseModel):
     phone: str = Field(max_length=20)
-    pin: str = Field(max_length=8)
+    password: str | None = Field(default=None, max_length=128)
+    pin: str | None = Field(default=None, max_length=128)   # old name, still accepted
+
+    @property
+    def secret(self):
+        return self.password if self.password is not None else (self.pin or "")
 
 
 class ChatIn(BaseModel):
@@ -56,20 +73,43 @@ class OrderIn(BaseModel):
     order_id: int
 
 
+class TransferDecideIn(BaseModel):
+    action: str = Field(pattern="^(approve|reject|cancel)$")
+    qty: int | None = Field(default=None, ge=1, le=1_000_000)
+    reason: str | None = Field(default=None, max_length=200)
+
+
+class TransferReceiveIn(BaseModel):
+    qty: int = Field(ge=0, le=1_000_000)
+
+
 def create_app(service=None):
     if service is None:
         repo = Repo()
         model = make_chat_model(json_output=True)
-        service = ChatService(repo, Supervisor(repo, model, ProductResolver(repo, model)))
+        service = ChatService(repo, Supervisor(repo, model, ProductResolver(repo, model, area=AreaStock(repo))))
     svc = service
     sessions = {}
     turn_locks = {}          # one chat turn at a time per chat (typing, card taps and voice tools)
     voice_settings = config.voice()
     managers = {}
     head_offices = {}
+    voice_resume = {}        # chat session token -> (live session handle, saved at): reconnect after a drop
     # Local-only app: no tracing, metrics or log export. (FastAPI's built-in OpenTelemetry hook also
     # fails with the installed opentelemetry-api, so it stays off.)
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None,
+    # Background stock-transfer check (plain SQL, every transfer_check_minutes), started with the server.
+    transfer_job = TransferJob(getattr(svc, "repo", None))
+    hold_job = HoldReleaseJob(getattr(svc, "repo", None))
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        transfer_job.start()
+        hold_job.start()
+        yield
+        transfer_job.stop()
+        hold_job.stop()
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan,
                   telemetry={"tracing": False, "metrics": False, "logs": False, "operation_spans": False})
 
     @app.middleware("http")
@@ -159,7 +199,7 @@ def create_app(service=None):
     def manager_script():
         return FileResponse(STATIC / "manager.js", media_type="text/javascript")
 
-    # ---- manager approval page (sign-in with phone + PIN; TEST manager logins)
+    # ---- manager approval page (sign-in with phone + password; TEST manager logins)
 
     @app.get("/api/manager/me")
     def manager_me(request: Request):
@@ -168,7 +208,7 @@ def create_app(service=None):
 
     @app.post("/api/manager/login")
     def manager_login(body: LoginIn):
-        s, message = svc.sign_in_manager(body.phone, body.pin)
+        s, message = svc.sign_in_manager(body.phone, body.secret)
         if not s:
             return JSONResponse({"ok": False, "message": message}, status_code=401)
         token = secrets.token_urlsafe(32)
@@ -210,6 +250,23 @@ def create_app(service=None):
     def manager_deliver(body: OrderIn, request: Request):
         return manager_action(request, svc.deliver, body.order_id)
 
+    # ---- stock transfers: a manager sees only their own warehouse's (from the session)
+
+    @app.get("/api/manager/transfers")
+    def manager_transfers(request: Request):
+        s = current_manager(request)
+        if not s:
+            return JSONResponse({"message": "Please sign in."}, status_code=401)
+        return {"transfers": cards.to_json(svc.manager_transfers(s.user_id))}
+
+    @app.post("/api/manager/transfers/{transfer_id}/dispatch")
+    def manager_transfer_dispatch(transfer_id: int, request: Request):
+        return manager_action(request, svc.transfer_dispatch, transfer_id)
+
+    @app.post("/api/manager/transfers/{transfer_id}/receive")
+    def manager_transfer_receive(transfer_id: int, body: TransferReceiveIn, request: Request):
+        return manager_action(request, svc.transfer_receive, transfer_id, body.qty)
+
     # ---- head office (web app /head-office): JSON only, read only, head office session only
 
     @app.get("/api/head-office/me")
@@ -219,7 +276,7 @@ def create_app(service=None):
 
     @app.post("/api/head-office/login")
     def head_office_login(body: LoginIn):
-        s, message = svc.sign_in_head_office(body.phone, body.pin)
+        s, message = svc.sign_in_head_office(body.phone, body.secret)
         if not s:
             return JSONResponse({"ok": False, "message": message}, status_code=401)
         token = secrets.token_urlsafe(32)
@@ -252,6 +309,85 @@ def create_app(service=None):
             return JSONResponse({"message": "Please sign in."}, status_code=401)
         return {"orders": cards.to_json(svc.head_office_orders(s.user_id, warehouse_id))}
 
+    # ---- head office: stock transfers (suggestions from real unmet demand; approve / reject / cancel)
+
+    @app.get("/api/head-office/transfers")
+    def head_office_transfers(request: Request, warehouse_id: int | None = None):
+        s = current_head_office(request)
+        if not s:
+            return JSONResponse({"message": "Please sign in."}, status_code=401)
+        out = svc.head_office_transfers(s.user_id, warehouse_id)
+        if transfer_job.enabled():
+            out["settings"]["job"] = "on"
+        return cards.to_json(out)
+
+    def head_office_action(request, fn, *args):
+        s = current_head_office(request)
+        if not s:
+            return JSONResponse({"ok": False, "message": "Please sign in."}, status_code=401)
+        ok, message = fn(s.user_id, *args)
+        return JSONResponse({"ok": ok, "message": message}, status_code=200 if ok else 409)
+
+    @app.post("/api/head-office/transfers/{transfer_id}/decide")
+    def head_office_transfer_decide(transfer_id: int, body: TransferDecideIn, request: Request):
+        return head_office_action(request, svc.transfer_decide, transfer_id, body.action, body.qty, body.reason)
+
+    @app.post("/api/head-office/transfers/check")
+    def head_office_transfer_check(request: Request):
+        return head_office_action(request, svc.transfer_check_now)
+
+    # ---- head office: pilot (migration 022). Real records only; the procedures check the role.
+
+    def pilot_range(date_from, date_to):
+        today = (dt.datetime.utcnow() + dt.timedelta(minutes=330)).date()
+        try:
+            f = dt.date.fromisoformat(date_from) if date_from else today - dt.timedelta(days=6)
+            t = dt.date.fromisoformat(date_to) if date_to else today
+        except ValueError:
+            return None
+        return f, t
+
+    @app.get("/api/head-office/pilot")
+    def head_office_pilot(request: Request, date_from: str | None = Query(None, alias="from"),
+                          date_to: str | None = Query(None, alias="to")):
+        s = current_head_office(request)
+        if not s:
+            return JSONResponse({"message": "Please sign in."}, status_code=401)
+        rng = pilot_range(date_from, date_to)
+        if not rng:
+            return JSONResponse({"message": "Dates must look like 2026-12-01."}, status_code=400)
+        ok, out = svc.pilot_report(s.user_id, *rng)
+        if not ok:
+            return JSONResponse({"message": out}, status_code=400)
+        return cards.to_json(out)
+
+    @app.get("/api/head-office/pilot.csv")
+    def head_office_pilot_csv(request: Request, date_from: str | None = Query(None, alias="from"),
+                              date_to: str | None = Query(None, alias="to")):
+        s = current_head_office(request)
+        if not s:
+            return JSONResponse({"message": "Please sign in."}, status_code=401)
+        rng = pilot_range(date_from, date_to)
+        if not rng:
+            return JSONResponse({"message": "Dates must look like 2026-12-01."}, status_code=400)
+        ok, out = svc.pilot_report(s.user_id, *rng)
+        if not ok:
+            return JSONResponse({"message": out}, status_code=400)
+        name = f"pilot_{rng[0]}_{rng[1]}.csv"
+        return Response(svc.pilot_csv(out), media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "no-store"})
+
+    @app.post("/api/head-office/calls/{call_id}/review")
+    def head_office_call_review(call_id: int, body: CallReviewIn, request: Request):
+        return head_office_action(request, svc.call_review, call_id, body.result, body.noise)
+
+    @app.get("/api/head-office/orders/{order_id}/parts")
+    def head_office_order_parts(order_id: int, request: Request):
+        s = current_head_office(request)
+        if not s:
+            return JSONResponse({"message": "Please sign in."}, status_code=401)
+        return {"parts": cards.to_json(svc.head_office_order_parts(s.user_id, order_id))}
+
     # ---- proforma invoice: the ordering officer, or a manager of a supplying warehouse
 
     @app.get("/invoice/{order_id}")
@@ -281,7 +417,7 @@ def create_app(service=None):
 
     @app.post("/api/login")
     def login(body: LoginIn):
-        s, message = svc.sign_in(body.phone, body.pin)
+        s, message = svc.sign_in(body.phone, body.secret)
         if not s:
             return JSONResponse({"ok": False, "message": message}, status_code=401)
         token = secrets.token_urlsafe(32)
@@ -332,7 +468,12 @@ def create_app(service=None):
     def voice_status(request: Request):
         if not current(request):
             return JSONResponse({"available": False, "message": "Please sign in again."}, status_code=401)
-        return {"available": voice_settings.available,
+        vs = voice_settings
+        return {"available": vs.available,
+                # Browser audio processing and noisy-place settings (app/config.py); numbers only.
+                "audio": {"hpf_hz": vs.hpf_hz, "alc_target_db": vs.alc_target_db, "alc_max_gain_db": vs.alc_max_gain_db,
+                          "noise_cal_ms": vs.noise_cal_ms, "noisy_auto_db": vs.noisy_auto_db,
+                          "barge_db": vs.barge_db, "barge_ms": vs.barge_ms, "capture_ms": vs.capture_ms},
                 "message": None if voice_settings.available else gemini.KEY_MISSING_TEXT + ". Voice calls are off; please type."}
 
     @app.websocket("/api/voice/ws")
@@ -351,24 +492,58 @@ def create_app(service=None):
         def get_session():
             return current(ws) if sessions.get(token) else None
 
-        def run_turn(s, check):
+        def run_turn(s, check, route_hint=None):
             """One chat turn under the chat's lock. check(s) -> message, or None to refuse."""
             with turn_lock(s):
                 message = check(s)
                 if message is None:
                     return None, None
-                return message, svc.handle(s, message)
+                return message, svc.handle(s, message, route_hint=route_hint)
 
         # Call language from the selector beside Start call: auto (default) or en / hi / te / gu.
         language = (ws.query_params.get("lang") or "auto").strip().lower()
         toolset = OfficerToolset(svc, get_session, run_turn, lambda r: chat_payload(r, time.perf_counter()),
                                  language=language)
+        # Noisy place: chosen before the call, or switched on by the noise measured before connecting.
+        noisy = ws.query_params.get("noisy") == "1"
+        try:
+            nd = float(ws.query_params.get("noise") or "")
+            if -120 <= nd <= 6:
+                toolset.client_stats["noise_db"] = round(nd, 1)
+        except ValueError:
+            pass
+        sess0 = get_session()
+        if sess0 and voice_settings.vocab_words:      # brand/product words of this officer's area (cached)
+            await asyncio.to_thread(toolset.build_vocab, svc.repo, svc.supervisor.resolver.area,
+                                    sess0.home_warehouse_id, voice_settings.vocab_words)
         call_settings = voice_settings
-        if voice_settings.language_code and toolset.language in LANGUAGE_CODES:
+        if toolset.language == "auto" and voice_settings.language_code:
+            # Auto: the officer's language is detected per sentence (and may switch), so no single language
+            # code is sent even if LIVE_LANGUAGE_CODE is set in .env (it applies when a language is chosen).
+            call_settings = dataclasses.replace(voice_settings, language_code=None)
+        elif voice_settings.language_code and toolset.language in LANGUAGE_CODES:
             # LIVE_LANGUAGE_CODE is set in .env: send the chosen language's code instead, so they agree.
             call_settings = dataclasses.replace(voice_settings, language_code=LANGUAGE_CODES[toolset.language])
+        # Reconnect after a dropped connection (?resume=1): continue the live session if it ended moments
+        # ago. The booking gate is new, so nothing is booked without a fresh read-back and a clear yes; a
+        # repeated yes for a booked quote returns the same order (request key), never a second one.
+        saved = voice_resume.pop(token, None)
+        handle = call_id = None
+        if ws.query_params.get("resume") == "1" and saved and time.time() - saved[1] < voice_settings.resume_seconds:
+            handle, call_id = saved[0], saved[2]
+
+        def save_handle(h, cid=None):
+            if h and voice_settings.resume_seconds:
+                voice_resume[token] = (h, time.time(), cid)
+
+        # Pilot record of this call (migration 022): times, products, orders, how it ended. Never audio.
+        sess = get_session()
+        record = CallRecord(svc.repo, sess.user_id, toolset.language) if sess and svc.repo else None
+        toolset.record = record
         reason = await run_call(ws, settings=call_settings, toolset=toolset,
-                                alive=lambda: None if get_session() else "session_timeout")
+                                alive=lambda: None if get_session() else "session_timeout",
+                                resume={"handle": handle, "save": save_handle, "call_id": call_id},
+                                record=record, noisy=noisy)
         try:
             await ws.close(code=1000 if reason in ("ended", "hangup") else 4000)
         except Exception:
