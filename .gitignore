@@ -1,38 +1,51 @@
 
+# ==========================================
 # Environment variables and secrets
+# ==========================================
 .env
 .env.*
 !.env.example
+!env.cloud.example
 
+# ==========================================
 # Python
+# ==========================================
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
 venv/
 
+# ==========================================
 # Local database files
+# ==========================================
 *.sqlite
 *.sqlite3
 *.db
+backups/
 
+# ==========================================
+# Local data and generated files
+# ==========================================
+data/
+
+# ==========================================
 # IDE and OS
+# ==========================================
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
 
+# ==========================================
+# Cloud deployment - private data and state
+# ==========================================
+deploy/sqlserver/inventory.bak
+deploy/.last_tag
+deploy/.deploy.env
 
-# Local data and generated files
-data/
-
-# Environment secrets
-.env
-.env.*
-!.env.example
-
-# Python cache
-__pycache__/
-*.pyc
-# Database backups
-backups/
+# ==========================================
+# Cloud credentials
+# ==========================================
+*-service-account*.json
+service-account*.json

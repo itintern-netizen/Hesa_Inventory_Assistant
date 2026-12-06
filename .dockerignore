@@ -8,7 +8,9 @@ __pycache__
 .env.*
 !.env.example
 backups
-data
+data/*
+!data/cache
+deploy
 tests
 docs
 .pytest_cache
