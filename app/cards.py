@@ -86,7 +86,8 @@ def quote(proc, resolution, policy_text):
                             "goods_total": p["goods_total"], "delivery_rs": p.get("delivery_rs") if own else None,
                             "delivered_total": delivered(p["goods_total"], p.get("delivery_rs")) if own else None}
                            for p in parts],
-                 "actions": ([{"label": "Book split", "message": "book split"}] if covered == Decimal(proc["qty"])
+                 "actions": ([{"label": "Book split" if len(parts) > 1 else "Book", "message": "book split"}]
+                             if covered == Decimal(proc["qty"])
                              # Short everywhere: a new quote for what is there (same words the officer
                              # could say; the Product Resolver keeps the pack and changes the quantity).
                              else [{"label": f"Quote the {qty_word(covered)} available",
@@ -118,12 +119,17 @@ def question(resolver_out):
     o = resolver_out.get("options")
     if not o:
         return None
-    card = {"type": "question", **{k: o[k] for k in ("ask", "product", "sku", "pack", "unit", "note") if k in o}}
+    card = {"type": "question", **{k: o[k] for k in ("ask", "product", "sku", "pack", "unit", "note", "in_area",
+                                                     "where", "regions") if k in o}}
     if o["ask"] == "product":
-        card["items"] = [{"n": i["n"], "product": i["product"], "sku": i["sku"],
+        # "stock": the stock status next to each product ("In stock at your home warehouse", ...), or None.
+        # "unavailable": the product asked for had no stock in the allowed area (the items are similar ones).
+        card["items"] = [{"n": i["n"], "product": i["product"], "sku": i["sku"], "stock": i.get("stock"),
                           "actions": [{"label": "Choose", "message": str(i["n"])}]} for i in o["items"]]
+        if o.get("unavailable"):
+            card["unavailable"] = o["unavailable"]
     elif o["ask"] == "pack":
-        card["items"] = [{"n": i["n"], "pack": i["pack"], "home_qty": i["home_qty"], "total_qty": i["total_qty"],
+        card["items"] = [{"n": i["n"], "pack": i["pack"], "uom_code": i.get("uom_code"), "home_qty": i["home_qty"], "total_qty": i["total_qty"],
                           "actions": [{"label": "Choose", "message": str(i["n"])}]} for i in o["items"]]
     elif o["ask"] == "confirm":
         card["actions"] = [{"label": "Yes", "message": "yes"}, {"label": "No", "message": "no"}]
