@@ -1,7 +1,8 @@
 "use client";
 // Head office app: likely shortages, old stock and orders for Gujarat and Madhya Pradesh.
-// Read only: FastAPI /api/head-office/* (head office session cookie). The numbers come from the
-// existing planning agents and order procedures; nothing here moves stock or decides orders.
+// FastAPI /api/head-office/* (head office session cookie). The numbers come from the existing planning
+// agents and order procedures. Orders are read only. Transfers: head office approves or rejects stock
+// transfer suggestions (components/Transfers.tsx); stock moves only when managers dispatch and receive.
 import { useCallback, useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import {
@@ -12,10 +13,13 @@ import {
   summaryCards,
   type HoMe,
   type HoOrder,
+  type HoOrderPart,
   type HoOverview,
   type Section,
 } from "@/lib/headOffice";
 import SignIn from "./SignIn";
+import { HeadOfficePilot } from "./Pilot";
+import { HeadOfficeTransfers } from "./Transfers";
 import { Note, Panel, StatusBadge } from "./ui";
 
 const TH = "px-3 py-2 text-left text-xs font-semibold uppercase tracking-wide text-ink-muted";
@@ -109,7 +113,42 @@ function OldStock({ o, all }: { o: HoOverview; all: boolean }) {
   );
 }
 
+/** Each warehouse's part of a split order: quantity, one delivered total, decision or state. */
+function SplitParts({ orderId }: { orderId: number }) {
+  const [parts, setParts] = useState<HoOrderPart[] | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let live = true;
+    api<{ parts: HoOrderPart[]; message?: string }>(`/api/head-office/orders/${orderId}/parts`)
+      .then((r) => {
+        if (!live) return;
+        if (r.ok) setParts(r.data.parts);
+        else setError(r.data.message ?? "Parts could not be read.");
+      })
+      .catch(() => live && setError("The server could not be reached."));
+    return () => {
+      live = false;
+    };
+  }, [orderId]);
+  if (error) return <span className="block text-xs text-red-800">{error}</span>;
+  if (!parts) return <span className="block text-xs text-ink-muted">Loading parts…</span>;
+  return (
+    <ul className="mt-1 divide-y divide-line rounded-md border border-line bg-white">
+      {parts.map((p) => (
+        <li key={p.part_no} className="flex flex-wrap justify-between gap-x-3 px-2 py-1 text-xs">
+          <span>
+            <span className="font-semibold">{p.warehouse}</span> · {p.qty} · {p.state}
+            {p.reason && <span className="block text-red-800">{p.reason}</span>}
+          </span>
+          <span className="tabular-nums whitespace-nowrap">{p.delivered ? `${p.delivered} delivered` : `${p.goods} goods`}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 function Orders({ orders }: { orders: HoOrder[] | null }) {
+  const [open, setOpen] = useState<number | null>(null);
   if (orders === null) return <p className="p-4 text-sm text-ink-muted">Loading orders…</p>;
   return (
     <Table head={["Order", "Officer", "Product", "Quantity", "Total", "From", "Status"]} empty={orders.length === 0}>
@@ -134,7 +173,22 @@ function Orders({ orders }: { orders: HoOrder[] | null }) {
               {o.delivered_total ? `goods ${o.goods_total} + delivery ${o.delivery}` : "goods only · delivery not set"}
             </span>
           </td>
-          <td className={TD}>{o.warehouses}</td>
+          <td className={TD}>
+            {o.warehouses}
+            {o.parts > 1 && (
+              <>
+                <button
+                  type="button"
+                  className="block min-h-9 text-xs font-semibold underline underline-offset-4"
+                  aria-expanded={open === o.order_id}
+                  onClick={() => setOpen(open === o.order_id ? null : o.order_id)}
+                >
+                  {open === o.order_id ? "Hide parts" : `Split: ${o.parts} parts`}
+                </button>
+                {open === o.order_id && <SplitParts orderId={o.order_id} />}
+              </>
+            )}
+          </td>
           <td className={TD}>
             <StatusBadge status={o.status} text={o.status_text} />
             {o.status === "pending_approval" && o.approvals_waiting > 0 && (
@@ -212,7 +266,7 @@ export default function HeadOfficeApp() {
     return (
       <div className="flex min-h-dvh flex-col">
         <header className="border-b-4 border-hesa bg-charcoal px-4 py-3 text-lg font-bold tracking-tight text-white">Hesa Stock</header>
-        <SignIn onSignedIn={loadMe} endpoint="/api/head-office/login" hint="Head office: your phone number and PIN." />
+        <SignIn onSignedIn={loadMe} endpoint="/api/head-office/login" hint="Head office: your phone number and password." />
       </div>
     );
   }
@@ -319,17 +373,23 @@ export default function HeadOfficeApp() {
                   {title}
                   {section === "aged" && <span className="ml-2 text-sm font-normal text-ink-muted">highest value first</span>}
                   {section === "orders" && <span className="ml-2 text-sm font-normal text-ink-muted">read only</span>}
+                  {section === "transfers" && <span className="ml-2 text-sm font-normal text-ink-muted">between our warehouses, from real unmet demand</span>}
+                  {section === "pilot" && <span className="ml-2 text-sm font-normal text-ink-muted">real calls and orders; all warehouses</span>}
                 </h2>
                 {section === "shortages" && <Shortages o={overview} all={all} />}
                 {section === "aged" && <OldStock o={overview} all={all} />}
                 {section === "orders" && <Orders orders={orders} />}
+                {section === "transfers" && <HeadOfficeTransfers warehouse={warehouse} signedOut={signedOut} />}
+                {section === "pilot" && <HeadOfficePilot signedOut={signedOut} />}
               </Panel>
             </>
           )}
         </main>
 
         <footer className="border-t border-line px-4 py-3 text-xs text-ink-muted md:px-6">
-          Based on generated demand and stock dates. Suggestions only; nothing moves automatically.
+          {section === "pilot"
+            ? "Pilot figures come only from real call records, real orders and head office reviews. No estimates."
+            : "Based on generated demand and stock dates. Suggestions only; nothing moves automatically."}
         </footer>
       </div>
     </div>

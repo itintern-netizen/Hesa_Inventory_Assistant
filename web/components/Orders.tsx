@@ -133,8 +133,19 @@ export default function Orders() {
     }
   }, [signedOut]);
 
+  // Updates by itself: approve, dispatch and delivered by a manager show here within 10 s (while the page is
+  // visible, and at once when the tab comes back into view).
   useEffect(() => {
     load();
+    const tick = () => {
+      if (document.visibilityState === "visible") void load();
+    };
+    const id = setInterval(tick, 10_000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", tick);
+    };
   }, [load]);
 
   return (
@@ -156,7 +167,7 @@ export default function Orders() {
         <Panel>
           <ul className="divide-y divide-line">
             {orders.map((o) => (
-              <OrderRow key={o.order_id} o={o} reload={load} signedOut={signedOut} />
+              <OrderRow key={`${o.order_id}-${o.status}`} o={o} reload={load} signedOut={signedOut} />
             ))}
           </ul>
         </Panel>
