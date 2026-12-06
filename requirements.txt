@@ -1,9 +1,9 @@
 pandas
 openpyxl
-pymssql
+pymssql==2.4.6
 pytest
 fastapi==0.165.1
 uvicorn==0.55.0
 langgraph==1.2.25
 langchain-core==1.9.0
-langchain-openai==1.8.6
+google-genai==3.7.0

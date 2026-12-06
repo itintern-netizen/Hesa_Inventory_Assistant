@@ -1,9 +1,9 @@
 "use client";
 // Warehouse manager app: orders that need this manager's warehouse, by tab, with Approve, Reject,
-// Dispatch and Mark delivered. Everything goes to the existing FastAPI /api/manager/* endpoints,
+// Dispatch and Mark delivered; plus stock transfers (Outgoing: Dispatch, Incoming: Receive). Everything goes to the existing FastAPI /api/manager/* endpoints,
 // which take the manager and warehouse from the session cookie. Each action needs a confirm tap;
 // the procedures check every rule again.
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import {
   ACTION_LABEL,
@@ -18,6 +18,7 @@ import {
   type Tab,
 } from "@/lib/manager";
 import SignIn from "./SignIn";
+import { ManagerTransfers, useManagerTransfers, waitingCount } from "./Transfers";
 import { Button, Note, Panel, StatusBadge } from "./ui";
 
 type Flash = { ok: boolean; text: string } | null;
@@ -52,10 +53,28 @@ function OrderCard({ o, busy, run }: { o: ManagerOrder; busy: boolean; run: (a: 
         </dd>
         <dt className="text-ink-muted">Total</dt>
         <dd>
-          <span className="font-semibold tabular-nums whitespace-nowrap">{o.amount}</span> <span className="text-ink-muted">({o.price}, goods only)</span>
+          {o.delivered ? (
+            <>
+              <span className="font-semibold tabular-nums whitespace-nowrap">{o.delivered}</span> <span className="text-ink-muted">delivered</span>
+              <span className="block text-xs text-ink-muted">
+                Goods {o.amount} ({o.price}) + delivery from this warehouse {o.delivery}
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="font-semibold tabular-nums whitespace-nowrap">{o.amount}</span> <span className="text-ink-muted">({o.price}, goods)</span>
+              <span className="block text-xs text-ink-muted">Delivery from this warehouse: {o.delivery ?? "not set"}</span>
+            </>
+          )}
         </dd>
       </dl>
-      {o.split && <p className="mt-1 text-xs text-ink-muted">Split order: {o.parts} warehouses. It is ready for delivery only when every warehouse approves.</p>}
+      {o.split && (
+        <p className="mt-1 text-xs text-ink-muted">
+          Split order from {o.parts} warehouses; shown here is only your part. It is ready for delivery only when every warehouse
+          approves. If any warehouse rejects, or nobody decides before the hold ends, the whole order is closed and all held stock
+          is released.
+        </p>
+      )}
       {o.status === "pending_approval" && o.decision === "approved" && <p className="mt-1 text-xs text-ink-muted">You approved. Waiting for the other warehouses.</p>}
       {o.hold_until && o.status === "pending_approval" && <p className="mt-1 text-xs text-ink-muted">Stock held until {o.hold_until}.</p>}
       <a href={`/invoice/${o.order_id}`} target="_blank" rel="noopener" className="mt-2 inline-block text-sm font-semibold underline underline-offset-4">
@@ -112,10 +131,14 @@ function OrderCard({ o, busy, run }: { o: ManagerOrder; busy: boolean; run: (a: 
 export default function ManagerApp() {
   const [me, setMe] = useState<ManagerMe | null>(null);
   const [orders, setOrders] = useState<ManagerOrder[] | null>(null);
-  const [tab, setTab] = useState<Tab>("pending");
+  const [tab, setTab] = useState<Tab | "outgoing" | "incoming">("pending");
   const [busy, setBusy] = useState(false);
   const [flash, setFlash] = useState<Flash>(null);
   const [loadError, setLoadError] = useState("");
+  const [newCount, setNewCount] = useState(0);
+  const seen = useRef<Set<number> | null>(null); // pending order ids already shown
+  const busyRef = useRef(false);
+  busyRef.current = busy;
 
   const signedOut = useCallback(() => {
     setOrders(null);
@@ -128,8 +151,29 @@ export default function ManagerApp() {
     if (r.status === 401) return signedOut();
     if (!r.ok) return setLoadError(r.data.message ?? "Orders could not be read just now.");
     setLoadError("");
+    const pending = r.data.orders.filter((o) => tabOf(o) === "pending").map((o) => o.order_id);
+    if (seen.current) {
+      const fresh = pending.filter((id) => !seen.current!.has(id)).length;
+      if (fresh) setNewCount((n) => n + fresh);
+    }
+    seen.current = new Set([...(seen.current ?? []), ...pending]);
     setOrders(r.data.orders);
   }, [signedOut]);
+
+  // Updates by itself: new orders appear without Refresh (every 5 s while the page is visible,
+  // and at once when the tab comes back into view). Skipped while an action is running.
+  useEffect(() => {
+    if (!me?.signed_in) return;
+    const tick = () => {
+      if (document.visibilityState === "visible" && !busyRef.current) void loadOrders();
+    };
+    const id = setInterval(tick, 5_000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [me?.signed_in, loadOrders]);
 
   const loadMe = useCallback(async () => {
     const r = await api<ManagerMe>("/api/manager/me").catch(() => null);
@@ -141,6 +185,8 @@ export default function ManagerApp() {
   useEffect(() => {
     loadMe();
   }, [loadMe]);
+
+  const transfers = useManagerTransfers(Boolean(me?.signed_in), signedOut);
 
   async function signOut() {
     await api("/api/manager/logout", { body: {} }).catch(() => undefined);
@@ -169,8 +215,8 @@ export default function ManagerApp() {
   }, [orders]);
 
   return (
-    <div className="mx-auto flex min-h-dvh w-full max-w-5xl flex-col">
-      <header className="sticky top-0 z-20 flex items-center justify-between border-b-4 border-hesa bg-charcoal px-4 py-3 text-white">
+    <div className="mx-auto flex min-h-dvh w-full max-w-5xl flex-col lg:max-w-none">
+      <header className="sticky top-0 z-20 flex items-center justify-between border-b-4 border-hesa bg-charcoal px-4 py-3 text-white lg:px-6">
         <span className="text-lg font-bold tracking-tight">
           Hesa Stock <span className="ml-1 text-sm font-semibold text-neutral-300">Approvals</span>
         </span>
@@ -190,18 +236,22 @@ export default function ManagerApp() {
       {me === null ? (
         <p className="p-6 text-sm text-ink-muted">Loading…</p>
       ) : !me.signed_in ? (
-        <SignIn onSignedIn={loadMe} endpoint="/api/manager/login" hint="Warehouse managers: your phone number and PIN." />
+        <SignIn onSignedIn={loadMe} endpoint="/api/manager/login" hint="Warehouse managers: your phone number and password." />
       ) : (
-        <main className="flex flex-1 flex-col gap-3 px-3 py-4 sm:px-4">
+        <main className="flex min-w-0 flex-1 flex-col gap-3 px-3 py-4 sm:px-4 lg:px-6">
           <div className="flex items-center justify-between gap-2">
-            <h1 className="text-xl font-bold">Orders for {me.warehouse}</h1>
+            <h1 className="text-xl font-bold">{tab === "outgoing" || tab === "incoming" ? "Transfers" : "Orders"} for {me.warehouse}</h1>
             <Button variant="secondary" disabled={busy} onClick={loadOrders}>
               Refresh
             </Button>
           </div>
 
-          <div role="tablist" aria-label="Order status" className="grid grid-cols-2 gap-1 sm:grid-cols-4">
-            {TABS.map((t) => {
+          <div role="tablist" aria-label="Orders and transfers" className="grid grid-cols-2 gap-1 sm:grid-cols-3 lg:grid-cols-6">
+            {[
+              ...TABS.map((t) => ({ ...t, n: byTab[t.id].length })),
+              { id: "outgoing" as const, label: "Outgoing transfers", n: waitingCount(transfers.transfers, "outgoing") },
+              { id: "incoming" as const, label: "Incoming transfers", n: waitingCount(transfers.transfers, "incoming") },
+            ].map((t) => {
               const active = t.id === tab;
               return (
                 <button
@@ -215,7 +265,7 @@ export default function ManagerApp() {
                   }`}
                 >
                   {t.label}
-                  <span className={`rounded-sm px-1.5 text-xs tabular-nums ${active ? "bg-hesa text-charcoal" : "bg-neutral-100"}`}>{byTab[t.id].length}</span>
+                  <span className={`rounded-sm px-1.5 text-xs tabular-nums ${active ? "bg-hesa text-charcoal" : "bg-neutral-100"}`}>{t.n}</span>
                 </button>
               );
             })}
@@ -227,7 +277,28 @@ export default function ManagerApp() {
             </div>
           )}
           {loadError && <Note tone="error">{loadError}</Note>}
+          {newCount > 0 && (
+            <div role="status" aria-live="polite" className="flex items-center gap-2">
+              <Note tone="warn">
+                {newCount === 1 ? "1 new order arrived." : `${newCount} new orders arrived.`}{" "}
+                <button
+                  type="button"
+                  className="font-semibold underline"
+                  onClick={() => {
+                    setTab("pending");
+                    setNewCount(0);
+                  }}
+                >
+                  Show pending
+                </button>
+              </Note>
+            </div>
+          )}
 
+          {tab === "outgoing" || tab === "incoming" ? (
+            <ManagerTransfers direction={tab} m={transfers} />
+          ) : (
+          <>
           <Panel>
             {orders === null ? (
               <p className="p-4 text-sm text-ink-muted">Loading orders…</p>
@@ -241,7 +312,9 @@ export default function ManagerApp() {
               </ul>
             )}
           </Panel>
-          <p className="text-xs text-ink-muted">Delivered orders from the last 30 days. Totals are goods only; delivery charge is not set.</p>
+          <p className="text-xs text-ink-muted">Delivered orders from the last 30 days.</p>
+          </>
+          )}
         </main>
       )}
     </div>

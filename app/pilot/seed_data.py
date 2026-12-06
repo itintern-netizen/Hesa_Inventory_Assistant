@@ -1,0 +1,106 @@
+"""DEMO DATA for the pilot (SQLite). Made up for the hackathon prototype; not from the MS SQL
+inventory and not real stock. Every screen labels it as demo data.
+
+Stock is given per SKU as (Secunderabad, Hyderabad North, Gachibowli). Some rows are low (<= the
+SKU's low-stock level) or zero on purpose, so the nearest-warehouse and split logic can be shown.
+"""
+
+DATA_LABEL = "DEMO DATA: pilot prototype, not real stock"
+
+WAREHOUSES = [
+    # id, name, area
+    ("SEC", "Secunderabad Central Hub", "Secunderabad"),
+    ("HYN", "Hyderabad North Depot", "Kompally"),
+    ("GCH", "Gachibowli Fulfillment Center", "Gachibowli"),
+]
+
+# Fixed road distances in km (demo values, symmetric).
+DISTANCES_KM = {
+    ("SEC", "HYN"): 14.0,
+    ("SEC", "GCH"): 24.0,
+    ("HYN", "GCH"): 29.0,
+}
+
+# sku, name, brand, category, pack, unit, aliases (how callers say it), low_level, (SEC, HYN, GCH)
+SKUS = [
+    ("ATTA-AAS-10KG", "Aashirvaad Shudh Chakki Atta 10 kg", "Aashirvaad", "Flour", "10 kg bag", "bag",
+     "atta, gehun ka atta, wheat flour, aata", 20, (120, 45, 8)),
+    ("ATTA-PIL-5KG", "Pillsbury Chakki Fresh Atta 5 kg", "Pillsbury", "Flour", "5 kg bag", "bag",
+     "pillsbury atta, chakki atta", 20, (35, 0, 60)),
+    ("RICE-SONA-25KG", "Sona Masoori Rice 25 kg", "Telangana Gold", "Rice", "25 kg bag", "bag",
+     "sona masoori, sona masuri, biyyam, chawal, rice bori", 15, (80, 60, 12)),
+    ("RICE-BAS-5KG", "India Gate Basmati Rice Classic 5 kg", "India Gate", "Rice", "5 kg bag", "bag",
+     "basmati, india gate", 10, (25, 18, 40)),
+    ("RICE-IDLI-25KG", "Idli Rice 25 kg", "Telangana Gold", "Rice", "25 kg bag", "bag",
+     "idli rice, idli biyyam, ukda chawal", 10, (0, 22, 6)),
+    ("DAL-TOOR-1KG", "Tata Sampann Toor Dal 1 kg", "Tata Sampann", "Pulses", "1 kg pack", "pack",
+     "toor dal, arhar dal, kandi pappu, tuvar", 40, (200, 150, 30)),
+    ("DAL-MOONG-1KG", "Tata Sampann Moong Dal 1 kg", "Tata Sampann", "Pulses", "1 kg pack", "pack",
+     "moong dal, pesara pappu, mung", 30, (90, 0, 25)),
+    ("DAL-CHANA-1KG", "Chana Dal 1 kg", "Fresho", "Pulses", "1 kg pack", "pack",
+     "chana dal, senaga pappu, bengal gram", 30, (60, 70, 0)),
+    ("OIL-SUN-1L", "Fortune Sunflower Oil 1 L", "Fortune", "Edible oil", "1 L pouch", "pouch",
+     "sunflower oil, fortune oil, tel, nune", 50, (300, 120, 45)),
+    ("OIL-SUN-15L", "Freedom Sunflower Oil 15 L Tin", "Freedom", "Edible oil", "15 L tin", "tin",
+     "freedom oil tin, oil dabba, 15 litre oil", 8, (18, 6, 0)),
+    ("OIL-GN-1L", "Dhara Groundnut Oil 1 L", "Dhara", "Edible oil", "1 L pouch", "pouch",
+     "groundnut oil, palli nune, moongphali tel, mungfali", 30, (40, 25, 15)),
+    ("OIL-MUS-1L", "Fortune Kachi Ghani Mustard Oil 1 L", "Fortune", "Edible oil", "1 L bottle", "bottle",
+     "mustard oil, sarson tel, kachi ghani", 20, (0, 0, 14)),
+    ("SALT-TATA-1KG", "Tata Salt 1 kg", "Tata", "Staples", "1 kg pack", "pack",
+     "tata salt, namak, uppu", 60, (400, 250, 180)),
+    ("SUGAR-1KG", "Sugar 1 kg", "Madhur", "Staples", "1 kg pack", "pack",
+     "sugar, cheeni, chakkera, shakkar", 60, (220, 90, 50)),
+    ("JAGG-1KG", "Jaggery 1 kg", "Organic Tattva", "Staples", "1 kg pack", "pack",
+     "jaggery, gud, bellam, gur", 20, (15, 30, 0)),
+    ("TEA-RL-500G", "Brooke Bond Red Label Tea 500 g", "Brooke Bond", "Beverages", "500 g pack", "pack",
+     "red label, chai patti, tea powder, chai", 30, (140, 80, 60)),
+    ("TEA-3R-1KG", "Brooke Bond 3 Roses Tea 1 kg", "Brooke Bond", "Beverages", "1 kg pack", "pack",
+     "3 roses, three roses tea", 15, (22, 0, 9)),
+    ("COFFEE-BRU-200G", "Bru Instant Coffee 200 g", "Bru", "Beverages", "200 g jar", "jar",
+     "bru coffee, coffee powder", 15, (30, 12, 20)),
+    ("BIS-PARLEG-800G", "Parle-G Gold Biscuits 800 g", "Parle", "Snacks", "800 g pack", "pack",
+     "parle g, parle biscuit, glucose biscuit", 40, (160, 200, 75)),
+    ("BIS-MARIE-250G", "Britannia Marie Gold 250 g", "Britannia", "Snacks", "250 g pack", "pack",
+     "marie biscuit, marie gold", 40, (0, 55, 90)),
+    ("NOOD-MAGGI-12", "Maggi 2-Minute Noodles 12-pack", "Nestle", "Snacks", "12 x 70 g pack", "pack",
+     "maggi, noodles", 25, (75, 40, 33)),
+    ("SOAP-LB-125", "Lifebuoy Total Soap 125 g (pack of 4)", "Lifebuoy", "Personal care", "4 x 125 g pack", "pack",
+     "lifebuoy, lifeboy soap, sabun", 30, (110, 65, 5)),
+    ("SOAP-SAN-100", "Santoor Sandal Soap 100 g (pack of 4)", "Santoor", "Personal care", "4 x 100 g pack", "pack",
+     "santoor, santur soap", 30, (85, 20, 48)),
+    ("SOAP-DET-125", "Dettol Original Soap 125 g (pack of 3)", "Dettol", "Personal care", "3 x 125 g pack", "pack",
+     "dettol soap", 20, (12, 40, 0)),
+    ("SHAM-CLIN-340", "Clinic Plus Shampoo 340 ml", "Clinic Plus", "Personal care", "340 ml bottle", "bottle",
+     "clinic plus, shampoo", 20, (45, 30, 26)),
+    ("PASTE-COL-200", "Colgate Strong Teeth 200 g", "Colgate", "Personal care", "200 g tube", "tube",
+     "colgate, toothpaste, manjan", 40, (180, 95, 70)),
+    ("PASTE-PEP-150", "Pepsodent Germicheck 150 g", "Pepsodent", "Personal care", "150 g tube", "tube",
+     "pepsodent", 20, (0, 15, 33)),
+    ("DET-SURF-1KG", "Surf Excel Easy Wash 1 kg", "Surf Excel", "Home care", "1 kg pack", "pack",
+     "surf excel, surf, washing powder", 40, (150, 60, 44)),
+    ("DET-WHEEL-1KG", "Wheel Active 2-in-1 1 kg", "Wheel", "Home care", "1 kg pack", "pack",
+     "wheel powder, wheel", 40, (95, 130, 20)),
+    ("DET-RIN-BAR", "Rin Detergent Bar 250 g (pack of 4)", "Rin", "Home care", "4 x 250 g pack", "pack",
+     "rin bar, rin sabun, kapde dhone ka sabun", 30, (8, 0, 0)),
+    ("DISH-VIM-500", "Vim Dishwash Bar 500 g", "Vim", "Home care", "500 g bar", "bar",
+     "vim bar, bartan sabun", 30, (100, 70, 65)),
+    ("CLEAN-HARPIC-1L", "Harpic Toilet Cleaner 1 L", "Harpic", "Home care", "1 L bottle", "bottle",
+     "harpic, toilet cleaner", 15, (26, 0, 11)),
+    ("SPICE-MDH-CHILLI", "MDH Deggi Mirch 100 g", "MDH", "Spices", "100 g pack", "pack",
+     "deggi mirch, lal mirch, chilli powder, karam", 25, (55, 35, 0)),
+    ("SPICE-TUR-200", "Everest Turmeric Powder 200 g", "Everest", "Spices", "200 g pack", "pack",
+     "haldi, pasupu, turmeric", 25, (70, 18, 52)),
+    ("SPICE-GM-100", "Everest Garam Masala 100 g", "Everest", "Spices", "100 g pack", "pack",
+     "garam masala", 20, (30, 24, 19)),
+    ("GHEE-AMUL-1L", "Amul Pure Ghee 1 L", "Amul", "Dairy", "1 L tin", "tin",
+     "amul ghee, ghee, neyyi", 15, (40, 8, 22)),
+    ("MILK-AMUL-1L", "Amul Taaza Toned Milk 1 L (UHT)", "Amul", "Dairy", "1 L carton", "carton",
+     "amul taaza, milk packet, doodh, palu", 50, (240, 0, 110)),
+    ("POHA-500G", "Poha (Flattened Rice) 500 g", "Fresho", "Staples", "500 g pack", "pack",
+     "poha, atukulu, chivda rice", 20, (0, 14, 28)),
+    ("RAVA-1KG", "Bombay Rava (Sooji) 1 kg", "Fresho", "Staples", "1 kg pack", "pack",
+     "rava, sooji, suji, upma rava", 25, (48, 33, 7)),
+    ("BESAN-1KG", "Besan (Gram Flour) 1 kg", "Rajdhani", "Flour", "1 kg pack", "pack",
+     "besan, senaga pindi, gram flour", 20, (36, 0, 0)),
+]

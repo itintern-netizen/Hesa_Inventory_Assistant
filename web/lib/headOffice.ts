@@ -55,6 +55,8 @@ export type HoOrder = {
   pack: string;
   qty: string;
   goods_total: string;
+  delivery?: string; // delivery total, or "not set" on older orders
+  delivered_total?: string | null;
   warehouses: string;
   parts: number;
   approvals_waiting: number;
@@ -64,13 +66,26 @@ export type HoOrder = {
 
 export type HoMe = { signed_in: boolean; name?: string };
 
-export type Section = "shortages" | "aged" | "orders";
+export type Section = "shortages" | "aged" | "orders" | "transfers" | "pilot";
+
+/** One supplying warehouse's part of an order (split orders): quantity, one delivered total, state. */
+export type HoOrderPart = {
+  part_no: number;
+  warehouse: string;
+  qty: string;
+  delivered: string | null;
+  goods: string;
+  state: string;
+  reason: string | null;
+};
 
 /** Only sections that work are listed. */
 export const SECTIONS: { id: Section; label: string }[] = [
   { id: "shortages", label: "Shortages" },
   { id: "aged", label: "Old stock" },
   { id: "orders", label: "Orders" },
+  { id: "transfers", label: "Transfers" },
+  { id: "pilot", label: "Pilot" },
 ];
 
 export function daysText(n: string | number | null | undefined): string {

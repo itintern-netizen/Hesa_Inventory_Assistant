@@ -2,11 +2,13 @@
 
   .venv/bin/python app/main.py
 """
+import dataclasses
 import secrets
+import threading
 import time
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
@@ -19,6 +21,10 @@ from invoice import render as render_invoice
 from models import make_chat_model
 from repo import Repo
 from service import ChatService
+import gemini
+from voice_call import origin_allowed, run_call
+import voice_tools
+from voice_tools import LANGUAGE_CODES, OfficerToolset
 
 STATIC = Path(__file__).resolve().parent / "static"
 COOKIE = "wh_session"
@@ -57,6 +63,8 @@ def create_app(service=None):
         service = ChatService(repo, Supervisor(repo, model, ProductResolver(repo, model)))
     svc = service
     sessions = {}
+    turn_locks = {}          # one chat turn at a time per chat (typing, card taps and voice tools)
+    voice_settings = config.voice()
     managers = {}
     head_offices = {}
     # Local-only app: no tracing, metrics or log export. (FastAPI's built-in OpenTelemetry hook also
@@ -289,13 +297,10 @@ def create_app(service=None):
         response.delete_cookie(COOKIE)
         return response
 
-    @app.post("/api/chat")
-    def chat(body: ChatIn, request: Request):
-        s = current(request)
-        if not s:
-            return JSONResponse({"reply": "Please sign in again.", "choices": []}, status_code=401)
-        t0 = time.perf_counter()
-        r = svc.handle(s, body.message)
+    def turn_lock(s):
+        return turn_locks.setdefault(s.thread_id, threading.Lock())
+
+    def chat_payload(r, t0):
         resolved = None
         if r.resolved:
             res = r.resolved
@@ -307,7 +312,67 @@ def create_app(service=None):
                  if str(x.get("href", "")).startswith(("/invoice/", "/planning"))]
         return {"reply": r.text, "choices": r.choices, "resolved": resolved, "runs": runs, "links": links,
                 "kind": r.kind, "card": cards.to_json(r.card) if r.card else None, "notice": r.notice,
+                # The words for a live call (voice_tools.speech: card fields only, no floor, no breakdown).
+                "say": voice_tools.speech(r.card),
                 "seconds": round(time.perf_counter() - t0, 2)}
+
+    @app.post("/api/chat")
+    def chat(body: ChatIn, request: Request):
+        s = current(request)
+        if not s:
+            return JSONResponse({"reply": "Please sign in again.", "choices": []}, status_code=401)
+        t0 = time.perf_counter()
+        with turn_lock(s):
+            r = svc.handle(s, body.message)
+        return chat_payload(r, t0)
+
+    # ---- real-time voice call (app/voice_call.py). Typing above stays the fallback.
+
+    @app.get("/api/voice/status")
+    def voice_status(request: Request):
+        if not current(request):
+            return JSONResponse({"available": False, "message": "Please sign in again."}, status_code=401)
+        return {"available": voice_settings.available,
+                "message": None if voice_settings.available else gemini.KEY_MISSING_TEXT + ". Voice calls are off; please type."}
+
+    @app.websocket("/api/voice/ws")
+    async def voice_ws(ws: WebSocket):
+        if not origin_allowed(ws, voice_settings.allowed_origins):
+            await ws.close(code=4403)            # before accept: the handshake is refused
+            return
+        token = ws.cookies.get(COOKIE)
+        if not token or not current(ws):
+            await ws.accept()
+            await ws.send_json({"type": "error", "code": "signed_out", "message": "Please sign in again."})
+            await ws.close(code=4401)
+            return
+        await ws.accept()
+
+        def get_session():
+            return current(ws) if sessions.get(token) else None
+
+        def run_turn(s, check):
+            """One chat turn under the chat's lock. check(s) -> message, or None to refuse."""
+            with turn_lock(s):
+                message = check(s)
+                if message is None:
+                    return None, None
+                return message, svc.handle(s, message)
+
+        # Call language from the selector beside Start call: auto (default) or en / hi / te / gu.
+        language = (ws.query_params.get("lang") or "auto").strip().lower()
+        toolset = OfficerToolset(svc, get_session, run_turn, lambda r: chat_payload(r, time.perf_counter()),
+                                 language=language)
+        call_settings = voice_settings
+        if voice_settings.language_code and toolset.language in LANGUAGE_CODES:
+            # LIVE_LANGUAGE_CODE is set in .env: send the chosen language's code instead, so they agree.
+            call_settings = dataclasses.replace(voice_settings, language_code=LANGUAGE_CODES[toolset.language])
+        reason = await run_call(ws, settings=call_settings, toolset=toolset,
+                                alive=lambda: None if get_session() else "session_timeout")
+        try:
+            await ws.close(code=1000 if reason in ("ended", "hangup") else 4000)
+        except Exception:
+            pass
 
     # ---- officer orders (web app): JSON only, this officer's orders only
 
@@ -336,6 +401,14 @@ def create_app(service=None):
         ok, message = svc.officer_cancel(s.user_id, order_id)
         return JSONResponse({"ok": ok, "message": message}, status_code=200 if ok else 409)
 
+    # The Hyderabad pilot (app/pilot, SQLite demo data) is no longer mounted: one application, real data.
+    # Its files are kept; app/pilot/server.py still runs it on its own if ever needed.
+
+    if not gemini.key_set():
+        import logging
+        logging.getLogger("uvicorn.error").warning(
+            "%s: the app starts; model routing falls back to the product search, and voice calls "
+            "are off until GEMINI_API_KEY is set in .env.", gemini.KEY_MISSING_TEXT)
     return app
 
 

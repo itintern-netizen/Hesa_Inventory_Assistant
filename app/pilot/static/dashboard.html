@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pilot: warehouse dashboard</title>
+<link rel="stylesheet" href="/pilot/static/pilot.css">
+</head>
+<body>
+<header class="top">
+  <strong>Hyderabad pilot</strong>
+  <nav><a href="/pilot">Caller</a> <a href="/pilot/dashboard" aria-current="page">Warehouse dashboard</a></nav>
+</header>
+<p id="keyBanner" class="banner warn" hidden></p>
+<p id="demoBanner" class="banner demo">DEMO DATA</p>
+<main class="wrap wide">
+  <section class="panel">
+    <div class="row"><h2>Stock</h2><span id="live" class="state">Connecting…</span>
+      <label class="row small"><input id="onlyLow" type="checkbox"> Low or zero only</label></div>
+    <div class="scroll"><table id="stock"><thead></thead><tbody></tbody></table></div>
+    <p class="muted small">Low = at or below the SKU's low-stock level. Updates live when an order is placed.</p>
+  </section>
+  <section class="panel">
+    <h2>Recent orders</h2>
+    <div id="orders"><p class="muted">No orders yet.</p></div>
+  </section>
+</main>
+<script src="/pilot/static/common.js"></script>
+<script src="/pilot/static/dashboard.js"></script>
+</body>
+</html>

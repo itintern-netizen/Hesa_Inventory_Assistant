@@ -111,7 +111,7 @@ export function MicButton({ voice, disabled }: { voice: Voice; disabled?: boolea
 }
 
 /** Status line + language, speaker and replay, shown above the text box. */
-export function VoiceBar({ voice }: { voice: Voice }) {
+export function VoiceBar({ voice, extra }: { voice: Voice; extra?: React.ReactNode }) {
   const { state } = voice;
   let status: React.ReactNode = null;
   if (state.status === "listening")
@@ -153,6 +153,7 @@ export function VoiceBar({ voice }: { voice: Voice }) {
         <button type="button" onClick={voice.replay} className="min-h-9 rounded-md border border-neutral-400 px-2 font-semibold">
           Replay
         </button>
+        {extra}
       </div>
       {(status || voice.notice) && (
         <p className="mt-1" role="status" aria-live="polite">
