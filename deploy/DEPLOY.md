@@ -1,7 +1,7 @@
 # Deploying to Google Cloud Run (one service, four containers)
 
 ```
-Internet --HTTPS--> Cloud Run (ONE instance: min 1, max 1, gen2, 2 vCPU, 6.25 GiB, CPU always on)
+Internet --HTTPS--> Cloud Run (ONE instance: min 1, max 1, gen2, about 2.6 vCPU and 5.8 GiB across the 4 containers, CPU always on)
                       ingress   Caddy :8080    /api /invoice /app.css -> backend ; everything else -> frontend
                       frontend  Next.js :3000  (sign-in, officer, manager, head-office pages)
                       backend   FastAPI :8000  (127.0.0.1 only), incl. the voice WebSocket /api/voice/ws
@@ -28,10 +28,29 @@ export RUNTIME_SA=wh-runtime
 export SERVICE=warehouse-app
 ```
 
-## 0. Fresh snapshot (optional; needs your local containers running)
+## 0. Pre-flight (on your machine, local containers running): users, snapshot, proof it restores
+Logins come from `.env` (never from code): `HEAD_OFFICE_PHONE/NAME/PASSWORD`, `MANAGER_DEFAULT_PASSWORD`,
+`OFFICER_DEFAULT_PASSWORD`, and `USER_PASSWORD_<phone digits>` for one user. Only PBKDF2 hashes reach the database.
 ```bash
-python3 db/backup.py cloud        # writes backups/inventory_cloud_<time>.bak; deploy.sh uses the newest one
+python3 db/sync_users.py                      # creates/updates the logins from .env (prints no password)
+python3 db/table_counts.py > counts_local.txt # row count of every table, to compare after the restore test
+python3 db/backup.py cloud                    # backups/inventory_cloud_<time>.bak (CHECKSUM + RESTORE VERIFYONLY); deploy.sh uses the newest
 ```
+The cloud database IS this snapshot (users, warehouses, stock, orders, calls): anything not in the local database
+when you run the backup is not in the cloud. Run `sync_users.py` BEFORE `backup.py`.
+
+Prove the snapshot restores into the exact cloud image (optional, ~3 min; verified once: all 32 tables identical):
+```bash
+cp backups/$(ls backups | grep inventory_cloud_ | sort | tail -1) deploy/sqlserver/inventory.bak
+docker build -t wh-sqlserver-verify deploy/sqlserver
+docker run -d --name wh-verify -e MSSQL_SA_PASSWORD='Choose#Strong1' -e APP_DB_PASSWORD='ChooseStrong1x' -e BACKUP_TOKEN=$(openssl rand -hex 32) wh-sqlserver-verify
+docker logs wh-verify 2>&1 | grep '\[restore\]'          # ... database ready
+docker exec -e SQLCMDPASSWORD='Choose#Strong1' wh-verify /opt/mssql-tools18/bin/sqlcmd -S 127.0.0.1 -U sa -C -d inventory -h -1 -W -s ' ' \
+  -Q "SET NOCOUNT ON; SELECT s.name+'.'+t.name, SUM(p.rows) FROM sys.tables t JOIN sys.schemas s ON s.schema_id=t.schema_id JOIN sys.partitions p ON p.object_id=t.object_id AND p.index_id IN (0,1) GROUP BY s.name,t.name ORDER BY 1" \
+  | awk '{printf "%-40s%s\n",$1,$2}' | diff counts_local.txt - && echo IDENTICAL
+docker rm -f wh-verify; rm deploy/sqlserver/inventory.bak
+```
+Line endings: the deploy files must be LF (`.gitattributes` enforces it). A CRLF `restore.sh` stops the sqlserver container from starting.
 
 ## 1. Log in, project, APIs
 ```bash
@@ -74,12 +93,13 @@ export VOICE_ALLOWED_ORIGINS="$(gcloud run services describe "$SERVICE" --region
 ```
 (Same-origin calls through Caddy are accepted anyway; this makes the setting explicit. Keep it exported for later deploys.)
 
-## 6. Smoke checks (read-only, create no order)
+## 6. Smoke checks and logins (read-only, create no order)
 ```bash
 export SMOKE_PHONE=...  SMOKE_PASSWORD=...     # optional: a field officer, for the product-search check
 ./deploy/smoke_checks.sh
 ```
-Then test the voice call by hand. The first start takes roughly 1-3 minutes (SQL Server restore).
+Then sign in once per page on the service URL: `/` (field officer), `/manager` (manager `500000NNNNN`, NNNNN = warehouse id), `/head-office`
+(phone and passwords from your `.env`), and test the voice call by hand. The first start takes roughly 1-3 minutes (SQL Server restore).
 
 ## 7. Roll back
 ```bash
@@ -109,13 +129,13 @@ gcloud run services delete "$SERVICE" --region "$REGION"        # stops the inst
 # or keep the service but let it scale to zero when idle (the next start still resets the database):
 gcloud run services update "$SERVICE" --region "$REGION" --min-instances 0
 ```
-A running instance (min 1, 2 vCPU, 6.25 GiB, CPU always on) is billed all the time. Back up first (step 8) if you need the data.
+A running instance (min 1, about 2.6 vCPU, 5.8 GiB, CPU always on) is billed all the time. Back up first (step 8) if you need the data.
 
 ## Security notes
 - **PIN lockout is on**: 5 wrong passwords in a row lock a login for 15 minutes (`app.usp_record_pin_attempt`, migration 005, used by
   `_sign_in` in `app/service.py` for officers, managers and head office). It is stored in the database, so a restart clears lockouts too.
 - **No debug endpoints**: FastAPI docs/OpenAPI/ReDoc are switched off (`app/main.py`); I found no debug route there.
-- **Old port-8000 pages are not reachable**: the backend listens on 127.0.0.1 only, and Caddy forwards only `/api/*`, `/invoice/*`
+- **Old port-8000 pages are not reachable**: the backend port 8000 is not exposed outside the instance (only Caddy's 8080 is), and Caddy forwards only `/api/*`, `/invoice/*`
   and `/app.css` to it, so the old static pages (`/planning`, `/manager.js`, `/app.js`) are never served from the backend.
   A chat link to `/planning` therefore shows the Next.js 404, as it already does locally.
 - **SQL port never leaves the instance**: SQL Server listens on 127.0.0.1 (`MSSQL_IP_ADDRESS`), Cloud Run only exposes the ingress

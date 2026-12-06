@@ -10,6 +10,9 @@
 # Optional: SERVICE (warehouse-app)  AR_REPO (warehouse)  RUNTIME_SA (wh-runtime, the service account name)
 #           GCS_BACKUP_BUCKET (empty: no restore from Cloud Storage)  VOICE_ALLOWED_ORIGINS (empty until you know the URL)
 #           ALLOW_PUBLIC (yes: anyone with the link can open the app; no: only IAM users with run.invoker)
+#           INLINE_SECRETS (no: Secret Manager; yes: put the secrets in the service settings from your local .env - only when
+#           the runtime account cannot read Secret Manager; anyone with view access to the project can then read them)
+#           RUNTIME_SA_EMAIL (full service account e-mail; overrides RUNTIME_SA)
 #           TAG (default: UTC timestamp)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -23,7 +26,7 @@ GCS_BACKUP_BUCKET="${GCS_BACKUP_BUCKET:-}"
 VOICE_ALLOWED_ORIGINS="${VOICE_ALLOWED_ORIGINS:-}"
 ALLOW_PUBLIC="${ALLOW_PUBLIC:-yes}"
 REPO="${REGION}-docker.pkg.dev/${PROJECT_ID}/${AR_REPO}"
-SA="${RUNTIME_SA}@${PROJECT_ID}.iam.gserviceaccount.com"
+SA="${RUNTIME_SA_EMAIL:-${RUNTIME_SA}@${PROJECT_ID}.iam.gserviceaccount.com}"   # RUNTIME_SA_EMAIL: full e-mail, e.g. the default compute account
 STATE=deploy/.last_tag
 mode="${1:-all}"
 
@@ -61,6 +64,29 @@ deploy() {
   sed -e "s|__SERVICE__|${SERVICE}|g" -e "s|__REGION__|${REGION}|g" -e "s|__REPO__|${REPO}|g" \
       -e "s|__TAG__|${TAG}|g" -e "s|__SA__|${SA}|g" -e "s|__BUCKET__|${GCS_BACKUP_BUCKET}|g" \
       -e "s|__ORIGINS__|${VOICE_ALLOWED_ORIGINS}|g" deploy/cloudrun.yaml > "$out"
+  if [ "${INLINE_SECRETS:-no}" = "yes" ]; then
+    echo "INLINE_SECRETS=yes: secrets go into the service settings (rotate them once Secret Manager access works)." >&2
+    BACKUP_TOKEN_VALUE="$(gcloud secrets versions access latest --secret BACKUP_TOKEN --project "$PROJECT_ID" 2>/dev/null || openssl rand -hex 32)" \
+      python3 - "$out" <<'PY'
+import json, os, re, sys
+path = sys.argv[1]
+env = {}
+for line in open(".env", encoding="utf-8"):
+    line = line.strip()
+    if line and not line.startswith("#") and "=" in line:
+        k, v = line.split("=", 1)
+        env[k.strip()] = v.strip().strip("\"'")
+env["BACKUP_TOKEN"] = os.environ["BACKUP_TOKEN_VALUE"].strip()
+text = open(path, encoding="utf-8").read()
+def sub(m):
+    name = m.group(1)
+    if not env.get(name):
+        sys.exit(f"{name} is missing in .env")
+    return f"- {{name: {name}, value: {json.dumps(env[name])}}}"
+text = re.sub(r"- name: (\w+)\n\s+valueFrom: \{secretKeyRef: \{name: \w+, key: latest\}\}", sub, text)
+open(path, "w", encoding="utf-8").write(text)
+PY
+  fi
   gcloud run services replace "$out" --project "$PROJECT_ID" --region "$REGION"
   rm -f "$out"
   if [ "$ALLOW_PUBLIC" = "yes" ]; then

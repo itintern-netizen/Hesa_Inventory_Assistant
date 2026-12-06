@@ -2,9 +2,14 @@
 # Run by deploy/deploy.sh (gcloud builds submit --config deploy/cloudbuild.yaml --substitutions=_REPO=...,_TAG=...).
 steps:
   - id: sqlserver
-    name: gcr.io/cloud-builders/docker
-    dir: deploy/sqlserver
-    args: ["build", "-t", "${_REPO}/sqlserver:${_TAG}", "."]
+    # Kaniko, not the docker builder: Cloud Build's docker daemon cannot unpack the newer SQL Server image layers
+    # ("failed to register layer: invalid tar header"). Kaniko pushes the image itself (so it is not under images:).
+    name: gcr.io/kaniko-project/executor:latest
+    args:
+      - "--dockerfile=Dockerfile"
+      - "--context=dir:///workspace/deploy/sqlserver"
+      - "--destination=${_REPO}/sqlserver:${_TAG}"
+      - "--cache=false"
     waitFor: ["-"]
   - id: backend
     name: gcr.io/cloud-builders/docker
@@ -22,7 +27,6 @@ steps:
     args: ["build", "-t", "${_REPO}/ingress:${_TAG}", "."]
     waitFor: ["-"]
 images:
-  - "${_REPO}/sqlserver:${_TAG}"
   - "${_REPO}/backend:${_TAG}"
   - "${_REPO}/frontend:${_TAG}"
   - "${_REPO}/ingress:${_TAG}"
