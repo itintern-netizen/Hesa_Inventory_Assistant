@@ -88,7 +88,7 @@ class Planning:
         for r in rows:
             if not r["has_history"] or not horizon:
                 continue
-            expected = Decimal(r["avg_daily"]) * horizon
+            expected = Decimal(r["avg_daily"] or 0) * horizon
             short = math.ceil(expected - Decimal(r["sellable_qty"]))
             if short > 0:
                 out.append({**r, "expected": expected, "short_qty": short})
@@ -102,7 +102,7 @@ class Planning:
         states = {c.strip() for c in (st["enabled_states"] or "").split(",") if c.strip()}
         spare = {}
         for r in rows:                         # what each source can give without hurting itself
-            own = math.ceil(Decimal(r["avg_daily"]) * horizon) if horizon else 0
+            own = math.ceil(Decimal(r["avg_daily"] or 0) * horizon) if horizon else 0
             spare[(r["warehouse_id"], r["product_id"], r["uom_code"], r["pcs_per_unit"])] = \
                 max(0, int(Decimal(r["sellable_qty"]) - own))
         by_variant = {}
