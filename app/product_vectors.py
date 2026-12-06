@@ -105,7 +105,21 @@ def embed_documents(texts):
     return [normalise(v) for v in vecs]
 
 
+_query_cache = {}               # words -> vector (the same words again cost no call)
+
+
 def _embed_query(words):
+    key = " ".join(words.lower().split())
+    if key in _query_cache:
+        return _query_cache[key]
+    v = _embed_query_call(words)
+    if len(_query_cache) > 256:
+        _query_cache.clear()
+    _query_cache[key] = v
+    return v
+
+
+def _embed_query_call(words):
     import gemini
     from google.genai import types
     resp = gemini.client().models.embed_content(

@@ -3,11 +3,13 @@
 Input: the Product Resolver's resolution (product, unit, pack, quantity) and the officer's id from
 the session. Output: the goods-only quote, written here from procedure results only.
 
-  - Home warehouse first, compared with up to two nearest warehouses holding the full quantity,
-    within the enabled states and max_delivery_km (dbo.policy_rule, applied in SQL by
-    app.usp_quote_goods). Home always counts.
-  - No single warehouse has it: a split suggestion from the nearest warehouses within the same
-    limits (app.usp_split_goods). Nothing is reserved.
+  - ONE home-first plan (migration 023 and the decision of 2026-12-06):
+      * home covers the quantity: home only (no comparison options);
+      * home has some or none: ALL of home's sellable stock, then the nearest allowed warehouse(s) for the
+        rest (app.usp_split_goods: home first, then by distance, enabled states and max_delivery_km), even if
+        another single warehouse could fill everything. Status "split_plan"; booking stays all parts or none;
+      * allowed stock still short: where the stock is, and a new quote for that quantity.
+    Nothing is reserved by a quote.
   - Delivery (migration 020): per supplying warehouse, km x delivery_rate_per_km, at least
     delivery_min_charge_rs, rounded up; home 0. Options are chosen and compared by the final
     delivered price (goods + delivery). Goods prices never below the floor (SQL); the floor is never
@@ -139,12 +141,35 @@ def format_split(h, split, lines):
     return "\n".join(out)
 
 
+def format_plan(h, parts, until):
+    """The home-first plan: each warehouse with its quantity and delivered price, one total."""
+    unit, qty, what = _what(h)
+    own = bool(parts) and "delivery_rs" in parts[0]
+    out = [f"You asked for {what}. Home first, then the nearest warehouses (all parts or none):"]
+    for p in parts:
+        where = (f"Home, {p['warehouse']}" if p["is_home"]
+                 else f"{_place(p)}, about {Decimal(p['distance_km']):,.1f} km away")
+        price = delivered_text(p["goods_total"], p["delivery_rs"]) if own else f"goods {money(p['goods_total'])}"
+        out.append(f"{p['part_no']}. {where}: {qty_text(p['qty'])} {plural(unit, p['qty'])} at "
+                   f"{money(p['unit_price'])} per {unit}, {price}.")
+    goods = sum(Decimal(p["goods_total"]) for p in parts)
+    dl = [p.get("delivery_rs") for p in parts]
+    dsum = None if (not own or any(d is None for d in dl)) else sum(Decimal(d) for d in dl)
+    out.append(f"Total: {delivered_text(goods, dsum)}." if own else f"Goods total {money(goods)}. {DELIVERY_NOT_SET}")
+    if len(parts) > 1:
+        out.append("Every supplying warehouse must approve its part; if one rejects, the whole order is cancelled.")
+    out.append(until)
+    return "\n".join(out)
+
+
 def format_quote(h, lines, split=None, split_lines=()):
     unit, qty, what = _what(h)
     until = f"Quote valid until {(h['expires_at'] + IST):%H:%M} IST."
     ref_price, ref_qty = h.get("home_ref_unit_price"), h.get("home_ref_qty")
     home_name = h["home_warehouse"]
     status = h["status"]
+    if status == "split_plan":
+        return format_plan(h, split_lines, until)
 
     if ref_price is None:
         home_note = f"No home price to compare: your home warehouse {home_name} has no priced stock of this."
@@ -232,8 +257,6 @@ def _format_delivered(h, lines, unit, qty, what, until, home_note, ref_price):
                        f"{money(l['unit_price'])} per {unit}. No delivery charge from home.")
         else:
             out.append(_other_line(l["option_no"], l, unit, ref_price, qty, home_total))
-    if home and len(lines) == 1:
-        out.append("No other warehouse has the full quantity to compare with (within the allowed states and distance).")
     out.append(until)
     return "\n".join(out)
 
@@ -265,6 +288,20 @@ class Procurement:
         try:
             header, lines = self.repo.quote(user_id, r["product_id"], r["uom_code"], r["pcs_per_unit"], r["qty"])
             split = parts = None
+            planned = False
+            home_line = next((l for l in lines if l["is_home"]), None)
+            if header["status"] == "quoted" and home_line:
+                lines = [home_line]                  # home covers it: quote home only
+            elif header["status"] == "quoted":
+                # Home has some or none: all of home's stock, then the nearest allowed warehouse(s), even if
+                # another single warehouse could fill everything. Booked all parts or none.
+                split, parts = self.repo.split(user_id, r["product_id"], r["uom_code"], r["pcs_per_unit"], r["qty"])
+                planned = bool(parts) and Decimal(split["covered_qty"]) == Decimal(header["requested_qty"])
+                if planned:
+                    header = dict(header, status="split_plan")
+                    lines = []
+                else:
+                    split = parts = None             # not expected; fall back to the single-warehouse options
             # Also when even all warehouses together are short ("unavailable"): the split suggestion then
             # lists where the stock is (within policy) and how much; it can't be booked as it stands.
             if header["status"] in ("no_single_warehouse", "outside_policy", "unavailable"):
