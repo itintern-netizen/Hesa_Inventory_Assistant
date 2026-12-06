@@ -1,3 +1,9 @@
+# Whole application: SQL Server + FastAPI backend + Next.js frontend.
+#   docker compose up -d --build
+#   open http://127.0.0.1:3000
+# First run only (creates the schema, loads data): see "tools" at the bottom.
+# SQL Server data lives in the container's writable layer (no volume): it is LOST if the
+# sqlserver container is removed or recreated. Back it up first.
 services:
   sqlserver:
     image: mcr.microsoft.com/mssql/server:2022-latest
@@ -7,8 +13,6 @@ services:
       MSSQL_SA_PASSWORD: "${MSSQL_SA_PASSWORD:?set it in .env}"
     ports:
       - "127.0.0.1:1436:1433"
-    volumes:
-      - sqldata:/var/opt/mssql
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "SQLCMDPASSWORD=\"$$MSSQL_SA_PASSWORD\" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -Q 'SELECT 1'"]
@@ -17,6 +21,61 @@ services:
       retries: 10
       start_period: 30s
 
-volumes:
-  sqldata:
-    name: warehouse-sqldata
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    container_name: warehouse-backend
+    env_file: .env
+    environment:
+      APP_HOST: 0.0.0.0
+      APP_PORT: "8000"
+      DB_HOST: sqlserver      # container-to-container: the service name and SQL Server's own port
+      DB_PORT: "1433"
+    volumes:
+      - ./data:/app/data      # catalog files and the product-vector cache (host folder, not the database)
+    expose:
+      - "8000"
+    depends_on:
+      sqlserver:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8000), 3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  frontend:
+    build:
+      context: ./web
+      args:
+        BACKEND_URL: http://backend:8000
+    container_name: warehouse-frontend
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # One-off admin commands (migrations, loading data, PINs). Not started by `up`.
+  #   docker compose --profile tools run --rm tools python db/migrate.py
+  tools:
+    profiles: ["tools"]
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    env_file: .env
+    environment:
+      DB_HOST: sqlserver
+      DB_PORT: "1433"
+    volumes:
+      - ./db:/app/db          # run the current scripts without rebuilding the image
+      - ./data:/app/data
+      - ./.env:/app/.env      # migrate.py writes APP_DB_PASSWORD here
+      - ./backups:/app/backups
+    depends_on:
+      sqlserver:
+        condition: service_healthy
