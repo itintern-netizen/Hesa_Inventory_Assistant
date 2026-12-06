@@ -1,8 +1,8 @@
 # SQL Server 2022 with the "inventory" database baked in as a verified backup (inventory.bak).
-# Pinned to the exact image digest of the local warehouse-sqlserver, so the backup always restores.
+# Base image: the moving 2022-latest tag (the registry no longer serves older digests). A backup restores onto the same or a newer version.
 # No password is in this image: MSSQL_SA_PASSWORD and APP_DB_PASSWORD come from the environment (Secret Manager).
 # deploy/deploy.sh copies the newest backups/inventory_cloud_*.bak to deploy/sqlserver/inventory.bak first.
-ARG MSSQL_IMAGE=mcr.microsoft.com/mssql/server@sha256:4525e3efac9f3e241cb003bb2ff2a82818b502f37e12049d788b1a9fa7e13b7f
+ARG MSSQL_IMAGE=mcr.microsoft.com/mssql/server:2022-latest
 FROM ${MSSQL_IMAGE}
 USER root
 # python3: the small ops server (health + GCS backup). No curl/jq needed.
