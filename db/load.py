@@ -189,7 +189,7 @@ def load(warehouses, rows, args):
     password = os.environ.get("MSSQL_SA_PASSWORD")
     if not password:
         sys.exit("Set the MSSQL_SA_PASSWORD environment variable first.")
-    conn = pymssql.connect(server="localhost", port=str(args.port), user="sa",
+    conn = pymssql.connect(server=os.environ.get("DB_HOST") or "localhost", port=str(args.port), user="sa",
                            password=password, database="inventory",
                            charset="UTF-8")
     try:
@@ -221,7 +221,7 @@ def main():
                    help="date the stock figures belong to, YYYY-MM-DD")
     p.add_argument("--stock", type=Path, default=DATA / "inventory_with_address.xlsx")
     p.add_argument("--master", type=Path, default=DATA / "Warehouse (1).xlsx")
-    p.add_argument("--port", default=1436, type=int)
+    p.add_argument("--port", default=int(os.environ.get("DB_PORT") or 1436), type=int)
     p.add_argument("--dry-run", action="store_true")
     args = p.parse_args()
     for f in (args.stock, args.master):
