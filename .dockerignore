@@ -2,8 +2,8 @@
 .venv
 node_modules
 .next
-__pycache__
-*.pyc
+**/__pycache__
+**/*.pyc
 .env
 .env.*
 !.env.example
@@ -14,3 +14,7 @@ deploy
 tests
 docs
 .pytest_cache
+.claude
+scripts
+*.md
+!requirements.txt
