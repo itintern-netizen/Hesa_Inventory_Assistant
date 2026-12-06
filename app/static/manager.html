@@ -16,7 +16,7 @@
     <form id="login" hidden autocomplete="off">
       <h2>Manager sign in</h2>
       <label>Phone number <input id="phone" type="tel" inputmode="tel" maxlength="20" required></label>
-      <label>PIN <input id="pin" type="password" inputmode="numeric" maxlength="8" required></label>
+      <label>Password <input id="pin" type="password" minlength="6" maxlength="128" required></label>
       <button type="submit">Sign in</button>
       <p id="login-msg" role="alert"></p>
     </form>

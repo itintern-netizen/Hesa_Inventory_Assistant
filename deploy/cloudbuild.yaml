@@ -1,0 +1,32 @@
+# Builds the four images in parallel and pushes them to the PRIVATE Artifact Registry repository.
+# Run by deploy/deploy.sh (gcloud builds submit --config deploy/cloudbuild.yaml --substitutions=_REPO=...,_TAG=...).
+steps:
+  - id: sqlserver
+    name: gcr.io/cloud-builders/docker
+    dir: deploy/sqlserver
+    args: ["build", "-t", "${_REPO}/sqlserver:${_TAG}", "."]
+    waitFor: ["-"]
+  - id: backend
+    name: gcr.io/cloud-builders/docker
+    args: ["build", "-f", "Dockerfile.backend", "-t", "${_REPO}/backend:${_TAG}", "."]
+    waitFor: ["-"]
+  - id: frontend
+    name: gcr.io/cloud-builders/docker
+    dir: web
+    # Cloud Run sidecars share localhost: the baked-in /api rewrite target points at the backend there.
+    args: ["build", "--build-arg", "BACKEND_URL=http://127.0.0.1:8000", "-t", "${_REPO}/frontend:${_TAG}", "."]
+    waitFor: ["-"]
+  - id: ingress
+    name: gcr.io/cloud-builders/docker
+    dir: deploy/caddy
+    args: ["build", "-t", "${_REPO}/ingress:${_TAG}", "."]
+    waitFor: ["-"]
+images:
+  - "${_REPO}/sqlserver:${_TAG}"
+  - "${_REPO}/backend:${_TAG}"
+  - "${_REPO}/frontend:${_TAG}"
+  - "${_REPO}/ingress:${_TAG}"
+options:
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_8
+timeout: 3000s

@@ -98,7 +98,7 @@ async function send(text) {
 $("login").addEventListener("submit", async (e) => {
   e.preventDefault();
   $("login-msg").textContent = "Checking…";
-  const { data } = await post("/api/login", { phone: $("phone").value, pin: $("pin").value });
+  const { data } = await post("/api/login", { phone: $("phone").value, password: $("pin").value });
   $("pin").value = "";
   if (data.ok) {
     $("login-msg").textContent = "";
