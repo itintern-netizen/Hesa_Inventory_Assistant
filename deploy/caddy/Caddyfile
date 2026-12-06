@@ -1,0 +1,38 @@
+# Ingress container: the only one with a published port (8080). Everything else listens on localhost.
+{
+	admin off
+	auto_https off
+}
+
+:8080 {
+	# FastAPI: the API (incl. the voice WebSocket /api/voice/ws), invoices and the invoice stylesheet.
+	# Caddy keeps the browser's Host header and upgrades WebSockets by itself, so the backend's
+	# same-origin check on the voice WebSocket sees the real Cloud Run host.
+	@backend path /api/* /invoice/* /app.css
+	handle @backend {
+		reverse_proxy 127.0.0.1:8000 {
+			flush_interval -1
+		}
+	}
+
+	# On-demand database export (deploy/backup_to_gcs.sh). Token-checked inside the SQL Server container.
+	@backup {
+		path /_ops/backup
+		method POST
+	}
+	handle @backup {
+		rewrite * /backup
+		reverse_proxy 127.0.0.1:8081
+	}
+
+	# Liveness of the ingress itself (used by the Cloud Run probe).
+	handle /_ingress_ok {
+		respond "ok" 200
+	}
+
+	# Everything else is the Next.js app. The old FastAPI pages on port 8000 (/, /manager, /planning,
+	# /app.js ...) are never forwarded to the backend.
+	handle {
+		reverse_proxy 127.0.0.1:3000
+	}
+}

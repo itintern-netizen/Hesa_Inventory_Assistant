@@ -1,0 +1,107 @@
+# One Cloud Run service, four containers sharing localhost (sidecars). Filled in by deploy/deploy.sh,
+# which replaces the __NAME__ placeholders. Deployed with: gcloud run services replace.
+#
+#   ingress (Caddy, :8080)  -> /api /invoice /app.css -> backend :8000, everything else -> frontend :3000
+#   frontend (Next.js :3000)    backend (FastAPI :8000)    sqlserver (127.0.0.1:1433, ops :8081)
+# Only port 8080 of the ingress container is reachable from outside the instance.
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: __SERVICE__
+  labels:
+    cloud.googleapis.com/location: __REGION__
+  annotations:
+    run.googleapis.com/ingress: all
+spec:
+  template:
+    metadata:
+      annotations:
+        run.googleapis.com/execution-environment: gen2        # second generation
+        run.googleapis.com/cpu-throttling: "false"            # CPU always allocated (SQL Server, voice, jobs)
+        run.googleapis.com/startup-cpu-boost: "true"
+        autoscaling.knative.dev/minScale: "1"                 # the database lives in this one instance
+        autoscaling.knative.dev/maxScale: "1"
+        # sqlserver healthy -> backend starts -> frontend starts -> ingress starts
+        run.googleapis.com/container-dependencies: '{"backend":["sqlserver"],"frontend":["backend"],"ingress":["frontend"]}'
+    spec:
+      serviceAccountName: __SA__
+      containerConcurrency: 80
+      timeoutSeconds: 3600                                    # voice WebSockets (VOICE_MAX_CALL_SECONDS is 900 by default)
+      containers:
+        - name: ingress                                       # first container with ports = the ingress container
+          image: __REPO__/ingress:__TAG__
+          ports:
+            - name: http1
+              containerPort: 8080
+          resources:
+            limits: {cpu: "0.1", memory: 256Mi}
+          startupProbe:
+            httpGet: {path: /_ingress_ok, port: 8080}
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 20
+          livenessProbe:
+            httpGet: {path: /_ingress_ok, port: 8080}
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 3
+        - name: frontend
+          image: __REPO__/frontend:__TAG__
+          resources:
+            limits: {cpu: "0.3", memory: 1Gi}
+          startupProbe:
+            tcpSocket: {port: 3000}
+            periodSeconds: 3
+            timeoutSeconds: 2
+            failureThreshold: 40
+          livenessProbe:
+            tcpSocket: {port: 3000}
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 3
+        - name: backend
+          image: __REPO__/backend:__TAG__
+          resources:
+            limits: {cpu: "0.6", memory: 1Gi}
+          env:
+            - {name: DB_HOST, value: "127.0.0.1"}
+            - {name: DB_PORT, value: "1433"}
+            - {name: APP_HOST, value: "127.0.0.1"}            # only the ingress container (same instance) can reach it
+            - {name: APP_PORT, value: "8000"}
+            - {name: APP_DB_USER, value: "wh_app"}
+            - {name: VOICE_ALLOWED_ORIGINS, value: "__ORIGINS__"}
+            - {name: LIVE_MODEL, value: "gemini-3.8-live"}
+            - {name: LOGIC_MODEL, value: "gemini-3.5-flash-lite"}
+            - {name: EMBED_MODEL, value: "gemini-embedding-2"}
+            - name: APP_DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: APP_DB_PASSWORD, key: latest}}
+            - name: GEMINI_API_KEY
+              valueFrom: {secretKeyRef: {name: GEMINI_API_KEY, key: latest}}
+          startupProbe:
+            httpGet: {path: /api/me, port: 8000}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 36
+          livenessProbe:
+            httpGet: {path: /api/me, port: 8000}
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+        - name: sqlserver
+          image: __REPO__/sqlserver:__TAG__
+          resources:
+            limits: {cpu: "1", memory: 4Gi}                   # SQL Server is capped at 3000 MB (MSSQL_MEMORY_LIMIT_MB)
+          env:
+            - {name: GCS_BACKUP_BUCKET, value: "__BUCKET__"}  # empty = always restore the baked-in backup
+            - name: MSSQL_SA_PASSWORD
+              valueFrom: {secretKeyRef: {name: MSSQL_SA_PASSWORD, key: latest}}
+            - name: APP_DB_PASSWORD
+              valueFrom: {secretKeyRef: {name: APP_DB_PASSWORD, key: latest}}
+            - name: BACKUP_TOKEN
+              valueFrom: {secretKeyRef: {name: BACKUP_TOKEN, key: latest}}
+          startupProbe:                                       # 200 only when the inventory database is ONLINE
+            httpGet: {path: /healthz, port: 8081}
+            periodSeconds: 10
+            timeoutSeconds: 9
+            failureThreshold: 24
+          # No livenessProbe on purpose: a restart would reset the database to the image snapshot.

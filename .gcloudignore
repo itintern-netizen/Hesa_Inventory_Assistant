@@ -1,0 +1,23 @@
+# What `gcloud builds submit` uploads. Without this file gcloud would use .gitignore, which hides data/ and the
+# staged backup. Secrets and big folders are excluded here.
+.git
+.gitignore
+.venv
+.claude
+.pytest_cache
+node_modules
+.next
+__pycache__
+*.pyc
+.env
+.env.*
+!.env.example
+env.cloud
+backups
+tests
+docs
+scripts
+data/*
+!data/cache
+data/cache/*
+!data/cache/product_vectors.json
