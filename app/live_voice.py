@@ -15,6 +15,7 @@ Events yielded by events() (plain dicts, provider-neutral):
   {"type": "tool_calls", "calls": [{"id", "name", "args"}]}
   {"type": "tool_cancel", "ids": [...]}
   {"type": "reconnecting"} / {"type": "reconnected"}
+  {"type": "speech_start"} / {"type": "speech_end"}   the model's voice activity detection, when it sends it
 
 API details follow the current Live API docs (aistudio.google.com/docs/live-api) and the installed
 SDK: session.receive() ends after each model turn, so it is called in a loop; GoAway is followed by
@@ -33,16 +34,18 @@ class LiveUnavailable(Exception):
     """No key, no model, or the provider SDK is missing."""
 
 
-def open_live(settings, system_instruction, tools):
+def open_live(settings, system_instruction, tools, resume_handle=None, noisy=False):
     """A not-yet-connected live session for the configured provider. tools: [{"name",
-    "description", "parameters": JSON schema}]."""
+    "description", "parameters": JSON schema}]. resume_handle: continue an earlier session (the
+    browser reconnected after a drop)."""
     if not settings.available:
         raise LiveUnavailable("no key or model set")
-    return GeminiLive(settings, system_instruction, tools)
+    return GeminiLive(settings, system_instruction, tools, resume_handle, noisy)
 
 
 class GeminiLive:
-    def __init__(self, settings, system_instruction, tools):
+    def __init__(self, settings, system_instruction, tools, resume_handle=None, noisy=False):
+        self._noisy = noisy
         try:
             from google import genai
             from google.genai import types
@@ -55,13 +58,18 @@ class GeminiLive:
         self._client = None
         self._cm = None
         self._session = None
-        self._handle = None                 # session resumption handle
+        self._handle = resume_handle        # session resumption handle
         self._closed = False
+        self._thinking = settings.thinking_level   # dropped if the model refuses it (see connect)
+
+    @property
+    def handle(self):
+        return self._handle
 
     # ---------------------------------------------------------------- connection
 
     def _config(self):
-        t = self.types
+        t, st = self.types, self._settings
         speech = {}
         if self._settings.voice_name:
             speech["voice_config"] = t.VoiceConfig(
@@ -79,15 +87,27 @@ class GeminiLive:
             input_audio_transcription=t.AudioTranscriptionConfig(),
             output_audio_transcription=t.AudioTranscriptionConfig(),
             speech_config=t.SpeechConfig(**speech) if speech else None,
-            # Outdoor noise: start of speech needs a clearer voice; wait a little longer before
-            # deciding the officer has finished (docs recommend 500-800 ms).
+            # Outdoor noise (values from .env, app/config.py): low start sensitivity and a prefix of
+            # speech before a turn starts, so traffic, wind and short noises neither start a turn nor
+            # cut off a reply; the end-of-speech wait is the main speed setting. Speaking over the
+            # agent still interrupts it (START_OF_ACTIVITY_INTERRUPTS) once that much speech is heard.
             realtime_input_config=t.RealtimeInputConfig(
                 automatic_activity_detection=t.AutomaticActivityDetection(
                     disabled=False,
-                    start_of_speech_sensitivity=t.StartSensitivity.START_SENSITIVITY_LOW,
-                    end_of_speech_sensitivity=t.EndSensitivity.END_SENSITIVITY_LOW,
-                    prefix_padding_ms=200,
-                    silence_duration_ms=700)),
+                    # Noisy place: always low start sensitivity, a longer prefix and a longer end-of-speech wait.
+                    start_of_speech_sensitivity=(t.StartSensitivity.START_SENSITIVITY_HIGH
+                                                 if st.vad_start == "high" and not self._noisy
+                                                 else t.StartSensitivity.START_SENSITIVITY_LOW),
+                    end_of_speech_sensitivity=(t.EndSensitivity.END_SENSITIVITY_HIGH if st.vad_end == "high"
+                                               else t.EndSensitivity.END_SENSITIVITY_LOW),
+                    prefix_padding_ms=(max(st.vad_prefix_ms, st.noisy_vad_prefix_ms) if self._noisy
+                                       else max(300, st.vad_prefix_ms)),
+                    silence_duration_ms=(max(st.vad_silence_ms, st.noisy_vad_silence_ms) if self._noisy
+                                         else st.vad_silence_ms)),
+                activity_handling=t.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS),
+            # Fastest replies: the lowest thinking level (LIVE_THINKING_LEVEL, default minimal).
+            thinking_config=(t.ThinkingConfig(thinking_level=getattr(t.ThinkingLevel, self._thinking.upper()))
+                             if self._thinking else None),
             context_window_compression=t.ContextWindowCompressionConfig(sliding_window=t.SlidingWindow()),
             session_resumption=t.SessionResumptionConfig(handle=self._handle),
         )
@@ -96,8 +116,18 @@ class GeminiLive:
         if self._client is None:
             self._client = self._genai.Client(api_key=self._settings.api_key,
                                               http_options={"api_version": "v1beta"})
-        self._cm = self._client.aio.live.connect(model=self._settings.model, config=self._config())
-        self._session = await self._cm.__aenter__()
+        try:
+            self._cm = self._client.aio.live.connect(model=self._settings.model, config=self._config())
+            self._session = await self._cm.__aenter__()
+        except Exception as e:
+            if not self._thinking:
+                raise
+            # Some live models take no thinking setting: connect again without it (and keep it off).
+            log.warning("live connect with thinking level %r failed (%s); retrying without it",
+                        self._thinking, type(e).__name__)
+            self._thinking = None
+            self._cm = self._client.aio.live.connect(model=self._settings.model, config=self._config())
+            self._session = await self._cm.__aenter__()
 
     async def _disconnect(self):
         cm, self._cm, self._session = self._cm, None, None
@@ -163,6 +193,12 @@ class GeminiLive:
                 yield {"type": "reconnected"}
 
     def _translate(self, msg):
+        va = getattr(msg, "voice_activity", None)
+        kind = getattr(getattr(va, "voice_activity_type", None), "name", "") if va is not None else ""
+        if kind == "ACTIVITY_START":
+            yield {"type": "speech_start"}
+        elif kind == "ACTIVITY_END":
+            yield {"type": "speech_end"}
         upd = msg.session_resumption_update
         if upd is not None and upd.resumable and upd.new_handle:
             self._handle = upd.new_handle
