@@ -1,0 +1,1 @@
+Suggested transfers show the distance. Nothing moves until someone approves.

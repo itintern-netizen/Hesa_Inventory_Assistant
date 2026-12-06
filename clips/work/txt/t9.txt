@@ -1,0 +1,4 @@
+A supervisor agent and four specialist
+agents: identify the product, check
+stock, check policy, book after a spoken
+yes.

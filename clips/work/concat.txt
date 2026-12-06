@@ -1,0 +1,6 @@
+file 'seg/01_open.mp4'
+file 'seg/02_call.mp4'
+file 'seg/03_manager.mp4'
+file 'seg/04_head.mp4'
+file 'seg/05_req.mp4'
+file 'seg/06_close.mp4'
