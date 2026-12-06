@@ -11,6 +11,9 @@ NUMBER_WORDS = {
     "ek": 1, "do": 2, "teen": 3, "tin": 3, "char": 4, "chaar": 4, "paanch": 5, "panch": 5,
     "chhe": 6, "che": 6, "chhah": 6, "saat": 7, "aath": 8, "nau": 9, "das": 10, "gyarah": 11,
     "barah": 12, "baarah": 12, "pandrah": 15, "bees": 20, "pachas": 50, "pachaas": 50, "sau": 100,
+    # Telugu / Gujarati words unlikely to be part of a product name (the live call also writes digits)
+    "okati": 1, "rendu": 2, "moodu": 3, "naalugu": 4, "nalugu": 4, "aidu": 5, "aaru": 6, "enimidi": 8,
+    "tommidi": 9, "tran": 3, "vees": 20,
 }
 
 # Unit words the officer may use -> uom_code values in the stock report.
