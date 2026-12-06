@@ -11,6 +11,8 @@ expiry, price and stock, and the same request key against duplicates) only when 
 If the officer interrupts the read-back, it must be read again (prepare_booking) before a yes counts.
 "No", "stop", "wait" or anything unclear books nothing.
 
+Outdoor noise: answer() treats silence, "hmm", a lone "ha"/"ji", a question or a long sentence as unclear.
+
 This cannot prove the read-back was complete or correct; the system instruction requires it, and the
 confirmation card on screen shows the same product, pack, quantity, warehouses and price.
 """
@@ -35,16 +37,39 @@ NO_GU = re.compile(r"\b(na|nathi|nai|thobho|ubho\s*raho)\b|"
                    + _gu_words("ના", "નહીં", "નહિ", "નથી", "થોભો", "રોકો", r"ઊભા\s*રહો"), re.I)
 
 
+# Outdoor noise: a laugh, a cough or traffic can be transcribed as a short sound like "ha", "ji" or "hmm".
+# Those alone are not a yes; with another yes word ("ha ji", "haan ji", "ha kar do") they are.
+WEAK_YES = {"ha", "han", "ji", "हा", "जी", "haji"}
+FILLER_SOUNDS = re.compile(r"^(h+m+|m+|u+h+|u+m+|a+h+|o+h+|e+h+|hmm+|uh-?huh)$", re.I)
+# A yes inside a question is not an answer ("haan, price kya hai?").
+QUESTION = re.compile(r"\?|\b(kya|kitna|kitne|kaun|kaunsa|kab|kahan|kyun|what|which|how|when|where|why|price|rate|"
+                      r"enti|entha|ela|ketla|ketlu|shu|kem)\b|क्या|कितना|कितने|ఎంత|ఏమి|કેટલા|શું", re.I)
+
+
+def _tokens(t):
+    return [w.lower() for w in re.findall(r"[\w\u0900-\u0DFF]+", t)]
+
+
 def answer(text):
-    """'yes', 'no' or 'unclear' for the officer's words. Any no-word wins over a yes."""
+    """'yes', 'no' or 'unclear' for the officer's words (live transcription). Any no-word wins.
+    Silence, filler sounds ("hmm"), a lone short sound ("ha", "ji"), a question, or a long sentence
+    with a yes somewhere in it are all 'unclear': the agent asks again and nothing is booked."""
     t = " ".join((text or "").split())
     if not t:
         return "unclear"
     if NO_BASE.search(t) or NO_GU.search(t):
         return "no"
-    if YES_BASE.search(t) or YES_GU.search(t):
-        return "yes"
-    return "unclear"
+    words = _tokens(t)
+    if not words or all(FILLER_SOUNDS.match(w) for w in words):
+        return "unclear"
+    if QUESTION.search(t) or len(words) > 6:
+        return "unclear"
+    if not (YES_BASE.search(t) or YES_GU.search(t)):
+        return "unclear"
+    strong = [w for w in words if w not in WEAK_YES and not FILLER_SOUNDS.match(w)]
+    if not strong and len(words) < 2:
+        return "unclear"                       # one short sound alone ("ha", "ji")
+    return "yes"
 
 
 class BookingGate:
