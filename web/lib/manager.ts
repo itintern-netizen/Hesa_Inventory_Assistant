@@ -15,6 +15,8 @@ export type ManagerOrder = {
   qty: string;
   price: string;
   amount: string;
+  delivery?: string; // this warehouse's delivery charge to the officer's home warehouse, or "not set"
+  delivered?: string | null; // this part delivered: goods + this warehouse's delivery charge (null when not set)
   decision: string | null;
   part_status: string;
   parts: number;
@@ -71,7 +73,13 @@ export function confirmText(a: Action, o: ManagerOrder): { text: string; warn?: 
     case "approve":
       return { text: `Approve ${what}?`, yes: "Yes, approve" };
     case "reject":
-      return { text: `Reject ${what}? The reserved stock is released for the whole order.`, yes: "Yes, reject" };
+      return {
+        text: `Reject ${what}? The reserved stock is released for the whole order.`,
+        warn: o.split
+          ? `This is a split order: rejecting your part cancels the whole order, including the parts other warehouses approved, and releases their held stock too.`
+          : undefined,
+        yes: "Yes, reject",
+      };
     case "dispatch":
       return {
         text: `Dispatch ${what}?`,

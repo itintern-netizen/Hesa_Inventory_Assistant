@@ -83,6 +83,12 @@ function signedIn(name, warehouse) {
   $("logout").hidden = false;
   $("who").textContent = `${name} · ${warehouse}`;
   load();
+  // Updates by itself every 10 s while the page is visible (new orders appear without reloading).
+  // Not while a reason is being typed.
+  setInterval(() => {
+    const typing = [...document.querySelectorAll("#orders input")].some((i) => i === document.activeElement || i.value);
+    if (document.visibilityState === "visible" && !typing) load();
+  }, 10000);
 }
 
 $("login").addEventListener("submit", async (e) => {

@@ -13,6 +13,10 @@ Rules:
   - Follow-ups ("the second one", "doosra", "haan", "make it 10", "10 kar do") work on the state
     kept per chat session by the checkpointer.
   - Models come only from app/models.py; this module names no provider and no model.
+  - Stock in the officer's allowed area (app/stock_area.py, optional): only products that have sellable stock
+    there are offered, in-stock ones first, each with its stock status. A matched product with no stock in the
+    area is never offered as a choice: the reply says so in one line (finished everywhere, or only outside the
+    area) and offers up to 3 similar products that are in stock (same brand or type, same pack).
 """
 import re
 import time
@@ -24,8 +28,10 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 
 import matcher
+import product_vectors
+from stock_area import join_names
 from extraction import message_product, parse_json, validate
-from text import FILLER, NUMBER_WORDS, UNIT_WORDS, normalize
+from text import FILLER, NUMBER_WORDS, SIZE_UNITS, UNIT_WORDS, normalize
 
 MAX_OFFER = 6
 UNIT_NAMES = {"bx": "box", "bag": "bag", "gunny bag": "gunny bag", "pcs": "piece", "pk": "pack",
@@ -77,6 +83,7 @@ Return ONLY a JSON object: {{"ranking": [numbers, best first], "confident": true
 class State(TypedDict, total=False):
     message: str
     user_id: int
+    home_id: int | None         # the officer's home warehouse (from the session), for the stock filter
     stage: str                  # idle | choose_product | confirm_product | choose_pack | need_qty | resolved
     candidates: list            # products offered (from the search only)
     product: dict | None
@@ -89,6 +96,7 @@ class State(TypedDict, total=False):
     terms: list                 # search texts (officer's words)
     hints: dict                 # quantity / unit / pack size typed with a new product
     choice: int | None
+    voice: bool                 # a live call: fewer questions, no model round trips for plain requests
     reply: dict                 # this turn's output
     trace: list                 # what happened this turn (model calls, timings), for the screen and tests
 
@@ -109,6 +117,13 @@ def _n(x):
 
 def _plural(unit, n=2):
     return unit if n == 1 or unit.endswith("s") else unit + "es" if unit.endswith("x") else unit + "s"
+
+
+def total_pieces(uom, pcs, qty):
+    """Pieces in qty units of a pack ("10 boxes of 576" -> 5760), or None for loose pieces / no pack size."""
+    if qty is None or uom == "pcs" or not pcs or Decimal(pcs) <= 0:
+        return None
+    return Decimal(pcs) * Decimal(qty)
 
 
 def _has_product_words(text):
@@ -147,25 +162,55 @@ def follow_up(message, stage, offered):
     if not rest and len(numbers) == 1:
         v = int(numbers[0]) if numbers[0].isdigit() else NUMBER_WORDS[numbers[0]]
         if v > 0:
+            units = {UNIT_WORDS[t] for t in toks if t in UNIT_WORDS}
+            if len(units) == 1:
+                # "10 pieces" / "8 boxes": the unit counts too, so 10 pieces is never read as 10 boxes.
+                return "set_details", {"qty": v, "unit": units.pop()}
             return "set_quantity", v
     return None, None
+
+
+# Voice mode (state["voice"], set by the Supervisor for a live call's tool) only changes HOW MANY questions are asked
+# and skips the two model round trips for plain requests: it never relaxes a check (the quote, the area and the
+# booking rules are untouched).
+PRICE_NEXT = {"rupaye", "rupaya", "rupee", "rupees", "rupay", "rs", "mrp", "inr", "wala", "wali", "vala", "ka", "ki"}
+
+
+def local_interpret(msg):
+    """The officer's request read in code, for a live call (no model): the words as said, and a quantity only
+    when the request opens with a number that is not a price or a size ("10 rupaye wala Lifebuoy" has none:
+    the app asks once). extraction.validate() then keeps only what is really in the message."""
+    toks = [t for t in normalize(msg) if t not in FILLER]
+    if not toks or not any(not t.replace(".", "").isdigit() and t not in UNIT_WORDS and t not in NUMBER_WORDS
+                           for t in toks):
+        return None                                   # no product words (e.g. "yes"): the model path decides
+    qty = None
+    first, nxt = toks[0], (toks[1] if len(toks) > 1 else "")
+    if nxt not in PRICE_NEXT and nxt not in SIZE_UNITS:
+        if first.isdigit():
+            qty = int(first)
+        elif first in NUMBER_WORDS and first != "do":
+            qty = NUMBER_WORDS[first]
+    return {"product": msg, "quantity": qty, "unit": None, "pack_size": None, "intent": "new_product"}
 
 
 class ProductResolver:
     """Build once per app; call turn() for each message. The model comes from app/models.py."""
 
-    def __init__(self, repo, model, checkpointer=None):
+    def __init__(self, repo, model, checkpointer=None, area=None):
         self.repo = repo
         self.model = model
+        self.area = area                    # stock_area.AreaStock, or None: no stock filter
         self.graph = self._build().compile(checkpointer=checkpointer or InMemorySaver())
 
     # ------------------------------------------------------------------ public
 
-    def turn(self, thread_id, message, user_id):
+    def turn(self, thread_id, message, user_id, home_warehouse_id=None, voice=False):
         """One officer message -> this turn's reply dict:
         {"kind": "resolved"|"question"|"not_found"|"no_stock"|"help"|"error", "text": str,
          "choices": [str], "resolution": {...} or None, "trace": [...]}"""
-        out = self.graph.invoke({"message": (message or "").strip()[:500], "user_id": user_id},
+        out = self.graph.invoke({"message": (message or "").strip()[:500], "user_id": user_id,
+                                 "home_id": home_warehouse_id, "voice": bool(voice)},
                                 config={"configurable": {"thread_id": thread_id}})
         reply = dict(out["reply"])
         reply["trace"] = out.get("trace", [])
@@ -233,6 +278,8 @@ class ProductResolver:
                 upd["choice"] = value
             if intent == "set_quantity":
                 upd["qty"] = value
+            if intent == "set_details":
+                upd["qty"], upd["unit"] = value["qty"], value["unit"]
             if intent == "reset":
                 upd.update(self._cleared())
                 upd["reply"] = {"kind": "help", "text": "Okay, starting over. " + self._help()["text"], "choices": []}
@@ -243,7 +290,11 @@ class ProductResolver:
                    "choose_pack": f"a list of {offered} packs was shown",
                    "confirm_product": "the officer was asked to confirm one product",
                    "need_qty": "the officer was asked how many"}[stage]
-        data = self._model_json(INTERPRET.format(context=context), msg, trace, "interpret") or {}
+        data = local_interpret(msg) if s.get("voice") else None
+        if data is not None:
+            trace.append({"step": "interpret", "local": True})
+        else:
+            data = self._model_json(INTERPRET.format(context=context), msg, trace, "interpret") or {}
         fields = validate(data, msg)                 # only what the officer actually wrote
         mp = message_product(msg, fields["quantity"])
         model_intent = data.get("intent") if isinstance(data.get("intent"), str) else ""
@@ -287,7 +338,8 @@ class ProductResolver:
         if intent == "choose" and stage == "choose_product":
             cands = s["candidates"]
             if not 1 <= s["choice"] <= len(cands):
-                return {"reply": self._ask_product(cands, prefix=f"Please pick a number from 1 to {len(cands)}.")}
+                return {"reply": self._ask_product(cands, prefix=f"Please pick a number from 1 to {len(cands)}.",
+                                                   home=s.get("home_id"))}
             return {"product": cands[s["choice"] - 1], "candidates": [], "packs": [], "pack": None}
         if intent == "choose" and stage == "choose_pack":
             packs = s["packs"]
@@ -300,12 +352,17 @@ class ProductResolver:
             return {**self._cleared(), "reply": {"kind": "help", "choices": [],
                     "text": "Okay. Please type the product name again, or its SKU."}}
         if intent == "set_details" and s.get("product"):
+            pk = s.get("pack")
+            if pk and (not s.get("unit") or s["unit"] == pk["uom_code"]) and not s.get("pack_size"):
+                return {}                            # same unit as the chosen pack: only the quantity changes
             return {"pack": None, "packs": []}       # unit or pack changed: choose the pack again
+        if intent == "set_details":
+            intent = "set_quantity"                  # no product yet: same as a bare quantity
         if intent == "set_quantity":
             if s.get("product"):
                 return {}
             if stage == "choose_product":
-                return {"reply": self._ask_product(s["candidates"], prefix=f"Noted: {s['qty']}.")}
+                return {"reply": self._ask_product(s["candidates"], prefix=f"Noted: {s['qty']}.", home=s.get("home_id"))}
             return {"reply": {"kind": "help", "choices": [],
                               "text": f"Which product do you want {s['qty']} of? " + self._help()["text"]}}
         return {"reply": self._repeat_question(s)}
@@ -337,8 +394,21 @@ class ProductResolver:
                         h.exact = h.near = False
                     found.append(h)
         found.sort(key=lambda h: (not h.exact, not h.full, -h.score))
+        # No exact and no spelling-tolerant match: add the nearest GJ/MP catalog products by embedding
+        # (only once the vectors are built; app/product_vectors.py). Never exact, so always shown to
+        # confirm. Skipped when a word match exists: the embedding call is a network round trip.
+        by_vector = []
+        if not any(h.exact or h.full or h.near for h in found):
+            longest = max(s["terms"], key=lambda t: len(normalize(t)))
+            for score, p in product_vectors.nearest(longest, index):
+                if p["product_id"] not in seen:
+                    seen.add(p["product_id"])
+                    by_vector.append(matcher.Hit(p, False, False, score, False, "embedding"))
+            if by_vector:
+                full = [h for h in found if h.full]
+                found = full + by_vector + [h for h in found if not h.full]
         trace.append({"step": "search", "terms": s["terms"], "found": len(found),
-                      "exact": sum(h.exact for h in found)})
+                      "exact": sum(h.exact for h in found), "by_embedding": len(by_vector)})
         if not found:
             text = (f"I couldn't find a product matching \"{s['terms'][0]}\" by name, alias or SKU. "
                     "Please check the name, or give the SKU.")
@@ -350,9 +420,23 @@ class ProductResolver:
         exact = [h for h in found if h.exact]
         pool = exact if exact else found
         hints = s.get("hints") or {}
+        if self._stock_on(s):
+            home = s["home_id"]
+            where = {h.product["product_id"]: self.area.where(home, h.product["product_id"]) for h in pool}
+            ok = [h for h in pool if where[h.product["product_id"]] == "in_area"]
+            best = pool[0]
+            # Nothing in stock, or the product the officer named is out of stock: say so, offer similar ones.
+            # (A brand search such as "Dove" just lists the in-stock products.)
+            if not ok or (best.exact and where[best.product["product_id"]] != "in_area"
+                          and not any(h.exact for h in ok)):
+                trace.append({"step": "stock_filter", "decision": "none_in_area", "searched": len(pool)})
+                return {**self._cleared(), "trace": trace, "qty": hints.get("qty"), "unit": hints.get("unit"),
+                        "pack_size": hints.get("pack_size"), **self._unavailable(s, best.product)}
+            trace.append({"step": "stock_filter", "kept": len(ok), "dropped": len(pool) - len(ok)})
+            pool = ok
         return {**self._cleared(), "trace": trace, "qty": hints.get("qty"), "unit": hints.get("unit"),
                 "pack_size": hints.get("pack_size"),
-                "candidates": [dict(h.product, _exact=h.exact, _full=h.full, _near=h.near) for h in pool[:12]]}
+                "candidates": [dict(h.product, _exact=h.exact, _full=h.full, _near=h.near, _score=h.score) for h in pool[:12]]}
 
     def _rank(self, s):
         trace = list(s.get("trace") or [])
@@ -361,6 +445,11 @@ class ProductResolver:
         if len(exact) == 1:                          # every typed word matches this one product
             trace.append({"step": "rank", "decision": "exact_match"})
             return {"trace": trace, "product": self._clean(exact[0]), "candidates": []}
+        if s.get("voice"):
+            best = self._voice_best(cands, s)
+            if best is not None:                     # one clear winner with stock at home: take it, no question
+                trace.append({"step": "rank", "decision": "voice_clear_best"})
+                return {"trace": trace, "product": self._clean(best), "candidates": []}
         order, confident = list(range(len(cands))), False
         if len(cands) > 1:
             listing = "\n".join(f"{i}. {c['name']}" for i, c in enumerate(cands, 1))
@@ -390,7 +479,25 @@ class ProductResolver:
                 "options": {"ask": "confirm", "product": ranked[0]["name"], "sku": ranked[0]["sku_code"]},
                 "text": f"Did you mean {ranked[0]['name']} (SKU {ranked[0]['sku_code']})? Reply yes or no."}}
         trace.append({"step": "decide", "decision": "ask_list", "offered": len(ranked)})
-        return {"trace": trace, "stage": "choose_product", "candidates": ranked, "reply": self._ask_product(ranked)}
+        return {"trace": trace, "stage": "choose_product", "candidates": ranked,
+                "reply": self._ask_product(ranked, home=s.get("home_id"))}
+
+    def _voice_best(self, cands, s):
+        """A live call asks only when two or more products are close. The winner must match every word strongly and
+        have stock at the home warehouse; strong rivals with a similar score make it a question, unless exactly one
+        of the close products has stock at home (the others cannot be supplied from home)."""
+        top = cands[0]
+        if not (top.get("_full") or top.get("_exact")) or not (self.area and s.get("home_id")
+                                                               and self.area.available(s["home_id"])):
+            return None
+        close = [top] + [c for c in cands[1:] if (c.get("_full") or c.get("_exact"))
+                         and c.get("_score", 0) >= top.get("_score", 0) - 0.08]
+        try:
+            at_home = [c for c in close
+                       if Decimal(self.area.product(s["home_id"], c["product_id"])["home"] or 0) > 0]
+        except Exception:
+            return None
+        return at_home[0] if len(at_home) == 1 else None
 
     @staticmethod
     def _clean(c):
@@ -402,16 +509,43 @@ class ProductResolver:
         product = s["product"]
         packs = [{k: v[k] for k in ("uom_code", "pcs_per_unit", "home_sellable_qty", "total_sellable_qty")}
                  for v in self.repo.variants(product["product_id"], product["sku_code"], s["user_id"])]
+        stock_note = None
+        if packs and self._stock_on(s):
+            # Only packs with sellable stock in the allowed area; the quantity shown is the area's, not all warehouses'.
+            inside = self.area.product(s["home_id"], product["product_id"])["packs"]
+            kept = [dict(p, total_sellable_qty=inside[(p["uom_code"], Decimal(p["pcs_per_unit"]))], in_area=True)
+                    for p in packs if (p["uom_code"], Decimal(p["pcs_per_unit"])) in inside]
+            if not kept:
+                return {**self._cleared(), **self._unavailable(s, product)}
+            if s.get("unit") and not any(p["uom_code"] == s["unit"] for p in kept) \
+                    and any(p["uom_code"] == s["unit"] for p in packs):
+                stock_note = f"{product['name']} has no stock in that pack in your area."
+                return {"stage": "choose_pack", "packs": kept, "qty": None, "unit": None,
+                        "reply": self._ask_pack(product, kept, prefix=stock_note)}
+            packs = kept
         if not packs:
             return {"stage": "idle", "reply": {"kind": "no_stock", "choices": [], "resolution": None,
                     "text": f"{product['name']} (SKU {product['sku_code']}) has no stock record in any warehouse."}}
         options = packs
         if s.get("unit"):
-            options = [p for p in options if p["uom_code"] == s["unit"]] or options
+            same = [p for p in options if p["uom_code"] == s["unit"]]
+            if not same:
+                # e.g. "10 pieces" but only boxes of 576: never read 10 as 10 boxes. Ask for the pack,
+                # then how many of it.
+                word = _unit(s["unit"])
+                note = f"{product['name']} is not sold per {word}."
+                return {"stage": "choose_pack", "packs": options, "qty": None, "unit": None,
+                        "reply": self._ask_pack(product, options, prefix=note)}
+            options = same
         if s.get("pack_size"):
             options = [p for p in options if Decimal(p["pcs_per_unit"]) == Decimal(str(s["pack_size"]))] or options
         if len(options) == 1:
             return {"pack": options[0], "packs": options}
+        if s.get("voice"):
+            # Use the pack that has stock at the home warehouse; ask only when two packs both have it.
+            at_home = [p for p in options if Decimal(p.get("home_sellable_qty") or 0) > 0]
+            if len(at_home) == 1:
+                return {"pack": at_home[0], "packs": options}
         return {"stage": "choose_pack", "packs": options, "reply": self._ask_pack(product, options)}
 
     def _ask_quantity(self, s):
@@ -428,28 +562,74 @@ class ProductResolver:
         res = {"product_id": p["product_id"], "sku_code": p["sku_code"], "product": p["name"],
                "uom_code": pk["uom_code"], "pcs_per_unit": pk["pcs_per_unit"], "qty": s["qty"]}
         unit = _unit(pk["uom_code"])
+        pieces = total_pieces(pk["uom_code"], pk["pcs_per_unit"], s["qty"])
         text = (f"Resolved: {p['name']} (SKU {p['sku_code']}), {pack_label(pk['uom_code'], pk['pcs_per_unit'])}, "
-                f"quantity {s['qty']} {_plural(unit, s['qty'])}.")
+                f"quantity {s['qty']} {_plural(unit, s['qty'])}"
+                + (f" ({_n(pieces)} pieces)" if pieces is not None else "") + ".")
         return {"stage": "resolved", "reply": {"kind": "resolved", "text": text, "choices": [], "resolution": res}}
 
     # ---- questions
 
-    def _ask_product(self, products, prefix=""):
+    def _stock_label(self, home, product_id):
+        """'In stock at your home warehouse' / 'In stock in your area', or None when stock is not checked."""
+        if not (self.area and home and self.area.available(home)):
+            return None
+        st = self.area.product(home, product_id)
+        return ("In stock at your home warehouse" if st["home"] > 0 else "In stock in your area") if st["area"] > 0 \
+            else "No stock in your area"
+
+    def _stock_on(self, s):
+        return bool(self.area and s.get("home_id") and self.area.available(s["home_id"]))
+
+    def _unavailable(self, s, product):
+        """The matched product has no sellable stock in the officer's area. One short line (finished in all
+        warehouses, or only outside the area, never a price), up to 3 similar products that are in stock, and a
+        next step. With similar products the officer picks one (the list is the open question)."""
+        home, name = s["home_id"], product["name"]
+        where = self.area.where(home, product["product_id"])
+        regions = self.area.product(home, product["product_id"])["regions"][:3] if where == "outside" else []
+        alts = self.area.similar(home, product, self.repo.search_index())
+        if where == "outside":
+            line = (f"{name} is available only in warehouses outside your area, so I can't book it from here. "
+                    f"It is in {join_names(regions)}. Ask your manager or head office.")
+            ask = " Want a similar one that is in stock? " + join_names(a["name"] for a in alts) + "." if alts else ""
+        else:
+            line = f"{name} is finished in all your warehouses."
+            ask = (" Same type in stock: " + ", ".join(a["name"] for a in alts) + ". Which one?") if alts else ""
+        info = {"product": name, "sku": product["sku_code"], "where": where, "regions": regions}
+        if not alts:
+            return {"stage": "idle", "reply": {"kind": "no_stock", "choices": [], "resolution": None,
+                    "options": {"ask": "no_stock", **info}, "text": line + " Tell me another product."}}
+        listing = "\n".join(f"{i}. {a['name']} (SKU {a['sku_code']}), {self._stock_label(home, a['product_id'])}"
+                            for i, a in enumerate(alts, 1))
+        return {"stage": "choose_product", "candidates": alts, "reply": {
+            "kind": "question", "choices": [str(i) for i in range(1, len(alts) + 1)], "resolution": None,
+            "text": line + ask + "\n" + listing,
+            "options": {"ask": "product", "unavailable": info,
+                        "items": [{"n": i, "product": a["name"], "sku": a["sku_code"],
+                                   "stock": self._stock_label(home, a["product_id"])} for i, a in enumerate(alts, 1)]}}}
+
+    def _ask_product(self, products, prefix="", home=None):
         lines = [f"{i}. {p['name']} (SKU {p['sku_code']})" for i, p in enumerate(products, 1)]
         head = (prefix + " " if prefix else "") + "These products match. Which one do you mean? Reply with the number."
         return {"kind": "question", "text": head + "\n" + "\n".join(lines),
                 "choices": [str(i) for i in range(1, len(lines) + 1)],
-                "options": {"ask": "product", "items": [{"n": i, "product": p["name"], "sku": p["sku_code"]}
-                                                        for i, p in enumerate(products, 1)]}}
+                "options": {"ask": "product", "items": [
+                    {"n": i, "product": p["name"], "sku": p["sku_code"],
+                     "stock": self._stock_label(home, p["product_id"])} for i, p in enumerate(products, 1)]}}
 
     def _ask_pack(self, product, packs, prefix=""):
+        scope = "in your area" if packs and packs[0].get("in_area") else "across all warehouses"
         lines = [f"{i}. {pack_label(p['uom_code'], p['pcs_per_unit'])}: {_n(p['home_sellable_qty'] or 0)} at your "
-                 f"home warehouse, {_n(p['total_sellable_qty'])} across all warehouses" for i, p in enumerate(packs, 1)]
-        head = (prefix + " " if prefix else "") + f"{product['name']} comes in more than one pack. Which one? Reply with the number."
+                 f"home warehouse, {_n(p['total_sellable_qty'])} {scope}" for i, p in enumerate(packs, 1)]
+        ask = ("comes in more than one pack. Which one? Reply with the number." if len(packs) > 1
+               else "comes in this pack. Reply 1 to choose it, then say how many.")
+        head = (prefix + " " if prefix else "") + f"{product['name']} {ask}"
         return {"kind": "question", "text": head + "\n" + "\n".join(lines),
                 "choices": [str(i) for i in range(1, len(lines) + 1)],
-                "options": {"ask": "pack", "product": product["name"], "sku": product["sku_code"],
-                            "items": [{"n": i, "pack": pack_label(p["uom_code"], p["pcs_per_unit"]),
+                "options": {"ask": "pack", "product": product["name"], "sku": product["sku_code"], "note": prefix or None,
+                            "in_area": scope == "in your area",
+                            "items": [{"n": i, "pack": pack_label(p["uom_code"], p["pcs_per_unit"]), "uom_code": p["uom_code"],
                                        "home_qty": p["home_sellable_qty"] or 0, "total_qty": p["total_sellable_qty"]}
                                       for i, p in enumerate(packs, 1)]}}
 
@@ -462,7 +642,7 @@ class ProductResolver:
     def _repeat_question(self, s):
         stage = s.get("stage") or "idle"
         if stage == "choose_product":
-            return self._ask_product(s["candidates"], prefix="I didn't get that.")
+            return self._ask_product(s["candidates"], prefix="I didn't get that.", home=s.get("home_id"))
         if stage == "choose_pack":
             return self._ask_pack(s["product"], s["packs"], prefix="I didn't get that.")
         if stage == "confirm_product":

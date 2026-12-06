@@ -28,6 +28,10 @@ const STATUS_LOOK: Record<string, string> = {
   cancelled: "bg-neutral-100 text-neutral-700 border-neutral-300",
   rejected: "bg-red-50 text-red-800 border-red-300",
   expired: "bg-neutral-100 text-neutral-700 border-neutral-300",
+  // stock transfers
+  suggested: "bg-hesa-soft text-charcoal border-hesa",
+  approved: "bg-sky-50 text-sky-900 border-sky-300",
+  received: "bg-emerald-50 text-emerald-900 border-emerald-300",
 };
 
 export function StatusBadge({ status, text }: { status: string; text: string }) {

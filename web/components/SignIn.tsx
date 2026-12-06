@@ -1,5 +1,5 @@
 "use client";
-// Phone + PIN sign-in. Field officers use FastAPI /api/login; managers /api/manager/login.
+// Phone + password sign-in. Field officers use FastAPI /api/login; managers /api/manager/login.
 import { useState, type FormEvent } from "react";
 import { api } from "@/lib/api";
 import { Button, Note, Panel } from "./ui";
@@ -7,7 +7,7 @@ import { Button, Note, Panel } from "./ui";
 export default function SignIn({
   onSignedIn,
   endpoint = "/api/login",
-  hint = "Field officers: your phone number and PIN.",
+  hint = "Field officers: your phone number and password.",
 }: {
   onSignedIn: () => void;
   endpoint?: string;
@@ -23,7 +23,7 @@ export default function SignIn({
     setBusy(true);
     setError("");
     try {
-      const r = await api<{ ok: boolean; message: string }>(endpoint, { body: { phone, pin } });
+      const r = await api<{ ok: boolean; message: string }>(endpoint, { body: { phone, password: pin } });
       if (r.ok) {
         sessionStorage.clear();
         onSignedIn();
@@ -57,14 +57,13 @@ export default function SignIn({
             />
           </label>
           <label className="flex flex-col gap-1 text-sm font-semibold">
-            PIN
+            Password
             <input
-              className="min-h-11 rounded-md border border-neutral-400 px-3 text-base font-normal tracking-widest"
+              className="min-h-11 rounded-md border border-neutral-400 px-3 text-base font-normal"
               type="password"
-              inputMode="numeric"
               autoComplete="current-password"
-              pattern="[0-9]{4,8}"
-              maxLength={8}
+              minLength={6}
+              maxLength={128}
               value={pin}
               onChange={(e) => setPin(e.target.value)}
               required
