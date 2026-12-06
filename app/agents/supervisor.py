@@ -116,6 +116,7 @@ class State(TypedDict, total=False):
     reply: dict
     context: dict
     runs: Annotated[list, merge_runs]
+    route_hint: str | None      # "product": the voice model already chose find_product_and_quote
 
 
 def _is_order_request(message):
@@ -148,13 +149,13 @@ class Supervisor:
 
     # ------------------------------------------------------------------ public
 
-    def turn(self, thread_id, message, user_id, home_state, home_warehouse_id=None):
+    def turn(self, thread_id, message, user_id, home_state, home_warehouse_id=None, route_hint=None):
         """One officer message -> {"kind", "text", "choices", "resolution", "runs", "seconds"}.
         user_id and home_state must come from the signed-in session."""
         t0 = time.perf_counter()
         out = self.graph.invoke({"message": (message or "").strip()[:500], "user_id": user_id,
                                  "home_state": home_state, "home_warehouse_id": home_warehouse_id,
-                                 "t0": t0, "runs": "reset"},
+                                 "t0": t0, "runs": "reset", "route_hint": route_hint},
                                 config={"configurable": {"thread_id": thread_id}})
         reply = dict(out["reply"])
         reply["runs"] = out.get("runs", [])
@@ -242,6 +243,10 @@ class Supervisor:
         toks = normalize(msg)
         if toks and set(toks) <= GREETING:
             return done("help", "rule: greeting")
+        if s.get("route_hint") == "product":
+            # Live call: the voice model chose the product tool, and voice_tools.message_for already sent
+            # yes/no, booking, cancel and status words elsewhere. Skip the routing model (one round trip).
+            return done("resolver", "voice tool: product")
 
         ctx = s.get("context") or {}
         context = ("nothing yet" if not ctx.get("product") else
@@ -299,7 +304,8 @@ class Supervisor:
         t = time.perf_counter()
         # A fresh context so the resolver's own graph doesn't inherit this graph's run config.
         out = contextvars.Context().run(self.resolver.turn, config["configurable"]["thread_id"],
-                                        s["message"], s["user_id"])
+                                        s["message"], s["user_id"], s.get("home_warehouse_id"),
+                                        s.get("route_hint") == "product")      # only a live call's tool sets this hint
         models = [x for x in out.get("trace", []) if x.get("step") in ("interpret", "rank")]
         return {"resolver_out": out,
                 "runs": self._run(s, "Product Resolver", t, model_calls=len(models))}
@@ -366,7 +372,10 @@ class Supervisor:
                     reply["text"] += "\n" + hint
                 ctx.update(product=r["resolution"]["product"], status=proc.get("status"),
                            quote={k: proc.get(k) for k in ("quote_id", "status", "expires_at", "product", "sku_code",
-                                                           "uom_code", "pcs_per_unit", "qty", "options", "split_parts")}
+                                                           "uom_code", "pcs_per_unit", "qty", "options", "split_parts",
+                                                           # the Order agent needs these to show the delivered
+                                                           # price (home delivery is Rs 0, not "not available")
+                                                           "delivery_mode", "home_warehouse")}
                            if proc.get("quote_id") else None)
             if s.get("order_note"):
                 reply["text"] = (ORDER_NOTE if reply["kind"] == "quote" else ORDER_NOTE_ASK) + "\n" + reply["text"]

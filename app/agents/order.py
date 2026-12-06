@@ -203,6 +203,8 @@ class Order:
             where = "your home warehouse " + chosen["warehouse"] if chosen["is_home"] else chosen["warehouse"]
             own = q.get("delivery_mode") == "own_rate"
             dl = chosen.get("delivery_rs") if own else None
+            if own and dl is None and chosen["is_home"]:
+                dl = Decimal(0)                      # delivery from the home warehouse is Rs 0 by rule
             price = (f"{delivered_text(chosen['goods_total'], dl)} to your home warehouse {q.get('home_warehouse') or ''}.".replace(" .", ".") if own
                      else f"goods total {money(chosen['goods_total'])}. Delivery charge not set.")
             text = (f"Please confirm: book {qty_text(q['qty'])} {plural(unit, q['qty'])} of {q['product']} "
@@ -222,11 +224,16 @@ class Order:
             return {"pending": pending, "reply": self._reply(text, choices=["Yes", "No"], card=card)}
         parts = q.get("split_parts") or []
         covered = sum(Decimal(p["qty"]) for p in parts)
-        if q["status"] in ("no_single_warehouse", "outside_policy") and parts and covered == Decimal(q["qty"]):
-            if isinstance(pick, int) or pick == "home":
+        if q["status"] in ("split_plan", "no_single_warehouse", "outside_policy") and parts \
+                and covered == Decimal(q["qty"]):
+            # split_plan: the one home-first plan of this quote; whatever the officer picked ("book", "home",
+            # "split", "option 1") books that plan.
+            if q["status"] != "split_plan" and (isinstance(pick, int) or pick == "home"):
                 return {"reply": self._reply("No single warehouse has the full quantity, so only the split can be "
                                              "booked. Say \"book split\".", choices=["book split"])}
             own = q.get("delivery_mode") == "own_rate"
+            if own:                                  # home part: Rs 0 by rule
+                parts = [dict(p, delivery_rs=Decimal(0)) if p["is_home"] and p.get("delivery_rs") is None else p for p in parts]
             lines = [f"{p['part_no']}. {p['warehouse']}: {qty_text(p['qty'])} {plural(unit, p['qty'])} at "
                      f"{money(p['unit_price'])} per {unit}, "
                      + (delivered_text(p["goods_total"], p.get("delivery_rs")) if own else f"goods {money(p['goods_total'])}")
@@ -238,14 +245,18 @@ class Order:
             price = (f"All parts: {delivered_text(total, dsum)} to your home warehouse {q.get('home_warehouse') or ''}.".replace(" .", ".") if own
                      else f"Combined goods total {money(total)}. Delivery charge not set.")
             text = (f"Please confirm: book {qty_text(q['qty'])} {plural(unit, q['qty'])} of {q['product']} "
-                    f"(SKU {q['sku_code']}) as a split order (all parts or none):\n" + "\n".join(lines)
-                    + f"\n{price} {hold_text} Every supplying "
-                    "warehouse's manager must approve.\nReply yes to book, or no.")
+                    f"(SKU {q['sku_code']})" + (" as a split order (all parts or none)" if len(parts) > 1 else "")
+                    + ":\n" + "\n".join(lines)
+                    + f"\n{price} {hold_text}"
+                    + (" Every supplying warehouse's manager must approve; if one rejects, the whole order is "
+                       "cancelled." if len(parts) > 1 else "")
+                    + "\nReply yes to book, or no.")
             pending = {"kind": "book", "quote_id": q["quote_id"], "option_no": None,
                        "parts": [{"warehouse_id": p["warehouse_id"], "qty": float(p["qty"]),
                                   "unit_price": float(p["unit_price"])} for p in parts],
                        "request_key": str(uuid.uuid4())}
-            card = {"type": "confirm", "action": "book", "quote_id": q["quote_id"], "order_type": "split",
+            card = {"type": "confirm", "action": "book", "quote_id": q["quote_id"],
+                    "order_type": "split" if len(parts) > 1 else "single",
                     "product": q["product"], "sku": q["sku_code"], "uom_code": q["uom_code"],
                     "pcs_per_unit": q["pcs_per_unit"], "qty": q["qty"], "goods_total": total,
                     "delivery_rs": dsum, "delivered_total": delivered(total, dsum) if own else None,
