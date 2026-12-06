@@ -85,8 +85,12 @@ export type QuoteCard = {
 
 export type QuestionCard = {
   type: "question";
-  ask: "product" | "pack" | "confirm" | "qty";
+  ask: "product" | "pack" | "confirm" | "qty" | "no_stock";
   note?: string | null; // e.g. "… is not sold per piece."
+  in_area?: boolean; // pack quantities are the allowed area's, not all warehouses'
+  where?: "outside" | "nowhere"; // ask = no_stock: only outside the allowed area, or nowhere
+  regions?: string[];
+  unavailable?: { product: string; sku: string; where: "outside" | "nowhere"; regions: string[] }; // the product asked for
   product?: string;
   sku?: string;
   pack?: string;
@@ -95,6 +99,7 @@ export type QuestionCard = {
     n: number;
     product?: string;
     sku?: string;
+    stock?: string | null; // "In stock at your home warehouse" / "In stock in your area"
     pack?: string;
     home_qty?: string;
     total_qty?: string;

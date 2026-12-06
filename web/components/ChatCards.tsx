@@ -208,17 +208,33 @@ function QuoteView({ q, live, busy, send, change }: { q: QuoteCard; live: boolea
                 ))}
               </div>
             </div>
-          ) : (
-            <p className="text-sm text-ink-muted">No other warehouse within the allowed area has the full quantity.</p>
-          )}
+          ) : null}
         </>
       )}
+
+      {q.status === "split_plan" && q.split && (() => {
+        const home = q.split!.parts.find((p) => p.is_home);
+        const others = q.split!.parts.filter((p) => !p.is_home);
+        return (
+          <Note tone="warn">
+            {home
+              ? `Your home warehouse ${q.home_warehouse ?? ""} has ${qty(home.qty)} ${plural(q.unit, home.qty)}; the rest comes from ${others.length === 1 ? "another warehouse" : "other warehouses"}.`
+              : `Your home warehouse ${q.home_warehouse ?? ""} does not have it; ${others.map((p) => p.warehouse).join(" and ")} will send it.`}
+          </Note>
+        );
+      })()}
 
       {!quoted && NOT_QUOTED[q.status] && <Note tone="warn">{NOT_QUOTED[q.status](q)}</Note>}
 
       {q.split && (
         <div className="flex flex-col gap-2">
-          <Title>{q.status === "unavailable" ? "Where the stock is (within your allowed area)" : "Split order (all parts or none)"}</Title>
+          <Title>
+            {q.status === "unavailable"
+              ? "Where the stock is (within your allowed area)"
+              : q.split.parts.length > 1
+                ? "Home first, then the nearest warehouses (all parts or none)"
+                : "Supplying warehouse"}
+          </Title>
           <div className="rounded-md border border-line bg-white">
             <ul className="divide-y divide-line">
               {q.split.parts.map((p) => (
@@ -246,7 +262,9 @@ function QuoteView({ q, live, busy, send, change }: { q: QuoteCard; live: boolea
                       </span>
                     </p>
                     <Breakdown goods={q.split.goods_total} delivery={q.split.delivery_rs} />
-                    <p className="text-xs text-ink-muted">Every supplying manager must approve</p>
+                    {q.split.parts.length > 1 && (
+                      <p className="text-xs text-ink-muted">Every supplying warehouse must approve its part. If one rejects, the whole order is cancelled.</p>
+                    )}
                   </>
                 ) : (
                   <>
@@ -295,10 +313,27 @@ function QuoteView({ q, live, busy, send, change }: { q: QuoteCard; live: boolea
 
 function QuestionView({ c, text, live, busy, send }: { c: QuestionCard; text: string; live: boolean; busy: boolean; send: Send }) {
   const [n, setN] = useState("");
+  if (c.ask === "no_stock")
+    return (
+      <Note tone="warn">
+        {c.where === "outside"
+          ? `${c.product} is available only in warehouses outside your area, so it can't be booked from here. It is in ${(c.regions ?? []).join(", ")}. Ask your manager or head office. Tell me another product.`
+          : `${c.product} is finished in all your warehouses. Tell me another product.`}
+      </Note>
+    );
   if (c.ask === "product")
     return (
       <div className="flex flex-col gap-2">
-        <p className="text-sm font-semibold">These products match. Which one do you mean?</p>
+        {c.unavailable && (
+          <Note tone="warn">
+            {c.unavailable.where === "outside"
+              ? `${c.unavailable.product} is available only in warehouses outside your area, so it can't be booked from here. It is in ${c.unavailable.regions.join(", ")}. Ask your manager or head office.`
+              : `${c.unavailable.product} is finished in all your warehouses.`}
+          </Note>
+        )}
+        <p className="text-sm font-semibold">
+          {c.unavailable ? "Similar products in stock. Which one do you want?" : (c.items?.some((i) => i.stock) ? "These products in stock match. Which one do you mean?" : "These products match. Which one do you mean?")}
+        </p>
         <ul className="divide-y divide-line overflow-hidden rounded-md border border-line bg-white">
           {c.items?.map((i) => (
             <li key={i.n}>
@@ -311,6 +346,7 @@ function QuestionView({ c, text, live, busy, send }: { c: QuestionCard; text: st
                 <span>
                   <span className="font-semibold">{i.product}</span>
                   <span className="block text-xs text-ink-muted">SKU {i.sku}</span>
+                  {i.stock && <span className="block text-xs font-semibold text-green-800">{i.stock}</span>}
                 </span>
                 <span aria-hidden className="text-ink-muted">›</span>
               </button>
@@ -338,7 +374,7 @@ function QuestionView({ c, text, live, busy, send }: { c: QuestionCard; text: st
                 <span>
                   <span className="font-semibold">{i.pack}</span>
                   <span className="block text-xs text-ink-muted">
-                    {qty(i.home_qty)} at your home warehouse · {qty(i.total_qty)} across all warehouses
+                    {qty(i.home_qty)} at your home warehouse · {qty(i.total_qty)} {c.in_area ? "in your area" : "across all warehouses"}
                   </span>
                 </span>
                 <span aria-hidden className="text-ink-muted">›</span>
@@ -515,16 +551,29 @@ export function OrderParts({ o }: { o: OrderCard["order"] }) {
               {p.reason && <span className="block text-xs text-red-800">{p.reason}</span>}
             </span>
             <span className="flex flex-col items-end">
-              <span className="font-semibold tabular-nums whitespace-nowrap">{money(p.line_total)}</span>
-              {isSet(p.delivery_rs) && (
-                <span className="text-xs text-ink-muted tabular-nums whitespace-nowrap">
-                  + delivery {money(p.delivery_rs)}
-                </span>
+              {isSet(p.delivery_rs) ? (
+                <>
+                  {/* One delivered total per warehouse: goods + that warehouse's delivery charge (paise, no float drift). */}
+                  <span className="font-semibold tabular-nums whitespace-nowrap">
+                    {money((Math.round(Number(p.line_total) * 100) + Math.round(Number(p.delivery_rs) * 100)) / 100)}
+                  </span>
+                  <span className="text-xs text-ink-muted tabular-nums whitespace-nowrap">
+                    goods {money(p.line_total)} + delivery {money(p.delivery_rs)}
+                  </span>
+                </>
+              ) : (
+                <span className="font-semibold tabular-nums whitespace-nowrap">{money(p.line_total)}</span>
               )}
             </span>
           </li>
         );
       })}
+      {o.parts.length > 1 && (
+        <li className="px-4 py-2 text-xs text-ink-muted">
+          Split order: every warehouse must approve its part. If one rejects, or nobody decides before the hold ends, the
+          whole order is closed and all held stock is released.
+        </li>
+      )}
     </ul>
   );
 }

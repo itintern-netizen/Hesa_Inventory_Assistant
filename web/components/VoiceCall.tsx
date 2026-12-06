@@ -5,13 +5,23 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
 import type { ChatReply } from "@/lib/types";
-import { CALL_LANGUAGES, LiveCall, type CallLanguage, type CallStatus, type TranscriptLine } from "@/lib/voice/liveCall";
+import {
+  CALL_LANGUAGES,
+  CANT_HEAR_TEXT,
+  LiveCall,
+  type AudioConfig,
+  type CallLanguage,
+  type CallStatus,
+  type NoisyMode,
+  type TranscriptLine,
+} from "@/lib/voice/liveCall";
 import { Button } from "./ui";
 
 export type Call = ReturnType<typeof useLiveCall>;
 
 const ACTIVE: CallStatus[] = ["connecting", "listening", "speaking"];
 const LANG_KEY = "wh_call_lang";
+const NOISY_KEY = "wh_call_noisy";
 
 function savedLanguage(): CallLanguage {
   try {
@@ -29,12 +39,31 @@ export function useLiveCall(onReply: (asked: string, reply: ChatReply) => void, 
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [muted, setMutedState] = useState(false);
+  const [level, setLevel] = useState(0);
+  const [noisy, setNoisy] = useState(false);
+  const [noisyMode, setNoisyMode] = useState<NoisyMode>("off");
+  const [noisyPlace, setNoisyPlaceState] = useState(false);
+  const audio = useRef<AudioConfig | null>(null);
+  const noisyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [seconds, setSeconds] = useState(0);
   const [available, setAvailable] = useState<boolean | null>(null);
   const [unavailableText, setUnavailableText] = useState("");
   const [language, setLanguageState] = useState<CallLanguage>("auto");
   useEffect(() => {
     setLanguageState(savedLanguage());
+    try {
+      setNoisyPlaceState(localStorage.getItem(NOISY_KEY) === "1");
+    } catch {
+      /* storage blocked */
+    }
+  }, []);
+  const setNoisyPlace = useCallback((on: boolean) => {
+    setNoisyPlaceState(on);
+    try {
+      localStorage.setItem(NOISY_KEY, on ? "1" : "0");
+    } catch {
+      /* storage blocked */
+    }
   }, []);
   const setLanguage = useCallback((l: CallLanguage) => {
     setLanguageState(l);
@@ -52,8 +81,9 @@ export function useLiveCall(onReply: (asked: string, reply: ChatReply) => void, 
 
   useEffect(() => {
     let live = true;
-    api<{ available: boolean; message: string | null }>("/api/voice/status").then((r) => {
+    api<{ available: boolean; message: string | null; audio?: AudioConfig }>("/api/voice/status").then((r) => {
       if (!live) return;
+      if (r.ok && r.data.audio) audio.current = r.data.audio;
       setAvailable(r.ok && r.data.available);
       setUnavailableText(r.ok ? r.data.message ?? "" : "Voice calls are not available right now. Please type.");
     });
@@ -79,7 +109,9 @@ export function useLiveCall(onReply: (asked: string, reply: ChatReply) => void, 
     setNote("");
     setLines([]);
     setMutedState(false);
-    const c = new LiveCall(language, {
+    setNoisy(false);
+    setNoisyMode("off");
+    const c = new LiveCall(language, noisyPlace, audio.current, {
       onStatus: setStatus,
       onTranscript: setLines,
       onReply: (asked, reply) => replyCb.current(asked, reply),
@@ -88,10 +120,17 @@ export function useLiveCall(onReply: (asked: string, reply: ChatReply) => void, 
         if (code === "session_timeout" || code === "signed_out") signedOutCb.current();
       },
       onNote: setNote,
+      onLevel: setLevel,
+      onNoisyMode: setNoisyMode,
+      onNoisy: () => {
+        setNoisy(true);
+        if (noisyTimer.current) clearTimeout(noisyTimer.current);
+        noisyTimer.current = setTimeout(() => setNoisy(false), 6000);
+      },
     });
     call.current = c;
     void c.start();
-  }, [status, language]);
+  }, [status, language, noisyPlace]);
 
   const end = useCallback(() => {
     call.current?.end();
@@ -105,7 +144,7 @@ export function useLiveCall(onReply: (asked: string, reply: ChatReply) => void, 
 
   const reportCardResult = useCallback((text: string) => call.current?.reportCardResult(text), []);
 
-  return { status, active, lines, error, note, muted, seconds, available, unavailableText, language, setLanguage, start, end, setMuted, reportCardResult };
+  return { status, active, lines, error, note, muted, seconds, level, noisy, noisyMode, noisyPlace, setNoisyPlace, available, unavailableText, language, setLanguage, start, end, setMuted, reportCardResult };
 }
 
 function clock(s: number) {
@@ -143,6 +182,10 @@ export function CallButton({ call, disabled }: { call: Call; disabled?: boolean 
         ))}
       </select>
     </label>
+    <label className="flex items-center gap-1 text-xs" title="Loud place (traffic, market, wind): the assistant waits a little longer and ignores short noises">
+      <input type="checkbox" checked={call.noisyPlace} onChange={(e) => call.setNoisyPlace(e.target.checked)} />
+      Noisy place
+    </label>
     <Button
       variant="secondary"
       className="min-h-9 gap-1.5 px-3 text-xs"
@@ -152,6 +195,18 @@ export function CallButton({ call, disabled }: { call: Call; disabled?: boolean 
     >
       <PhoneIcon /> Start call
     </Button>
+    </span>
+  );
+}
+
+/** Mic level meter: five bars, lit by the current input level. */
+function MicMeter({ level }: { level: number }) {
+  const lit = Math.round(level * 5);
+  return (
+    <span className="flex h-4 items-end gap-0.5" role="meter" aria-label="Microphone level" aria-valuemin={0} aria-valuemax={5} aria-valuenow={lit}>
+      {[1, 2, 3, 4, 5].map((i) => (
+        <span key={i} className={`w-1 rounded-sm ${i <= lit ? "bg-emerald-600" : "bg-neutral-300"}`} style={{ height: `${i * 3 + 1}px` }} />
+      ))}
     </span>
   );
 }
@@ -192,6 +247,7 @@ export function CallPanel({ call }: { call: Call }) {
           <span className="font-mono text-sm tabular-nums" aria-label="Call time">
             {clock(call.seconds)}
           </span>
+          <MicMeter level={call.muted ? 0 : call.level} />
           {call.note && <span className="text-xs text-ink-muted">{call.note}</span>}
           <span className="flex-1" />
           <Button variant="secondary" className="min-h-9 px-3 text-xs" aria-pressed={call.muted} onClick={() => call.setMuted(!call.muted)} disabled={call.status === "connecting"}>
@@ -201,9 +257,21 @@ export function CallPanel({ call }: { call: Call }) {
             End call
           </Button>
         </div>
+        {call.noisy && (
+          <p role="status" className="mt-1 text-xs font-semibold text-amber-800">
+            {CANT_HEAR_TEXT}
+          </p>
+        )}
+        {call.noisyMode !== "off" && (
+          <p role="status" className="mt-1 text-xs text-ink-muted">
+            {call.noisyMode === "auto"
+              ? "Noisy place mode is on: the background is loud, so I wait a little longer for you to finish."
+              : "Noisy place mode is on."}
+          </p>
+        )}
         <div className="mt-2 max-h-28 overflow-y-auto text-sm" aria-label="Live transcript">
           {call.lines.length === 0 ? (
-            <p className="text-xs text-ink-muted">Speak now. Say the product and how many you need. Booking needs a tap on Confirm.</p>
+            <p className="text-xs text-ink-muted">Speak now. Say the product and how many you need. To book, answer yes after the read-back.</p>
           ) : (
             call.lines.map((l) => (
               <p key={l.id}>
