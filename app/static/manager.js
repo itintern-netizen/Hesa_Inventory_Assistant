@@ -88,13 +88,13 @@ function signedIn(name, warehouse) {
   setInterval(() => {
     const typing = [...document.querySelectorAll("#orders input")].some((i) => i === document.activeElement || i.value);
     if (document.visibilityState === "visible" && !typing) load();
-  }, 10000);
+  }, 5000);
 }
 
 $("login").addEventListener("submit", async (e) => {
   e.preventDefault();
   $("login-msg").textContent = "Checking…";
-  const { data } = await call("/api/manager/login", { phone: $("phone").value, pin: $("pin").value });
+  const { data } = await call("/api/manager/login", { phone: $("phone").value, password: $("pin").value });
   $("pin").value = "";
   if (data.ok) { $("login-msg").textContent = ""; signedIn(data.name, data.warehouse); }
   else $("login-msg").textContent = data.message;
