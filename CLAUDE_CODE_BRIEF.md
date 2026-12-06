@@ -326,3 +326,112 @@ Applies to goods-only chat quotes (`app.usp_quote_goods`, migration 011). TEST-r
   Such quotes show no validity time and no "Nothing is booked until you confirm".
 - Units: "10 pieces" keeps its unit (follow-ups and extraction fallback); no per-piece pack -> the app asks for the
   pack instead of reading 10 as 10 boxes. Box/bag quotes and read-backs give total pieces (10 x 576 = 5,760).
+
+## Stock transfers (2026-12-06, migration 021, backup `backups/inventory_pre021_20261205T214527Z.bak`)
+- **Real demand only.** `dbo.usp_quote_build` now calls `dbo.usp_unmet_demand_record` whenever the officer's HOME
+  warehouse can't fill the whole request (short = asked - home sellable). One row per officer, warehouse, pack and
+  IST day (unique index): asking again that day (chat or live call) raises `times_asked`/`last_seen_at` and keeps
+  the larger ask. Rows before 021 keep their old meaning (short across all warehouses). `dbo.demand_history`
+  (generated) is not used. TEST officers and TEST requests are left out.
+- **Check** `app.usp_transfer_run` (applock, one transaction): destination = warehouse+pack with unmet demand in
+  `transfer_demand_days` (30) whose short units exceed sellable there + approved/dispatched transfers to it.
+  Sources: same pack, enabled states, within `max_delivery_km`, `allow_interstate_transfer` respected, priced,
+  nearest first, then oldest received (no expiry dates exist in the data; one lot per pack per warehouse).
+  `dbo.fn_transfer_spare`: spare = sellable (already net of reserved, hold, expired) - own unmet demand -
+  CEILING(sellable x `transfer_keep_percent` (20) %) - other open suggestions from that lot. Several sources if
+  needed. No duplicate while one is open (suggested/approved/dispatched) for product+pack+destination. Stale
+  suggestions are cancelled (no longer needed / source can't spare / out of policy). No transport cost.
+  Real orders: their holds are never offered; "ordered elsewhere" is shown in the reason.
+- **Timer** `app/transfer_job.py`: thread started by FastAPI lifespan; first run 60 s after start, then every
+  `transfer_check_minutes` (15, read each cycle). `TRANSFER_JOB=off` disables it. Head office "Check now".
+- **Flow** `dbo.stock_transfer` (+ `dbo.transfer_run`): suggested -> approved (`app.usp_transfer_decide`, head
+  office, qty may be lowered; re-checks spare; reserves at source) -> dispatched (`app.usp_transfer_dispatch`,
+  source manager; on hand and reserved down, source floor carried) -> received (`app.usp_transfer_receive`,
+  destination manager, qty 0..approved; into the destination's one lot, created with source 'transfer' if
+  missing). Reject (suggested) / cancel (approved) release holds. `stock_movement.transfer_id`, types
+  reserve/release/transfer_out/transfer_in. A repeated action returns "unchanged" and moves nothing.
+- `dbo.fn_sellable_lots`: a lot with `transfer_floor_price` but no snapshot row sells on hand - reserved; floor =
+  the higher of report floor and carried floor. Floor never returned (repo `FORBIDDEN_COLUMNS` updated).
+- **API/Web:** `/api/head-office/transfers` (+ `/{id}/decide`, `/check`), `/api/manager/transfers`
+  (+ `/{id}/dispatch`, `/{id}/receive`). Head office sidebar "Transfers"; manager tabs "Outgoing transfers" /
+  "Incoming transfers" (own warehouse only, approved onward). Both refresh every 10 s. `components/Transfers.tsx`,
+  `lib/transfers.ts`. Officers: nothing. The old `dbo.transfer_suggestion` table (empty, unused) is left as is.
+
+## Live call: speed and outdoor noise (2026-12-06)
+- Settings (app/config.py `VoiceSettings`, all optional in .env, listed in .env.example): VOICE_VAD_START_SENSITIVITY=low,
+  VOICE_VAD_END_SENSITIVITY=low, VOICE_VAD_PREFIX_MS=300, VOICE_VAD_SILENCE_MS=600, LIVE_THINKING_LEVEL=minimal
+  (retries without it if the model refuses), VOICE_CAPTURE_MS=20, VOICE_TOOL_WAIT_MS=1000, VOICE_RESUME_SECONDS=300.
+- Timing log per turn (server console "voice turn: ..." and browser console): speech end -> tool call, tool done,
+  first audio sent, first audio played. Times only. `voice mic applied: {...}` logs what the browser applied.
+- Speed: pooled DB connections (repo.py `_app_connection`, 8 max, 5 min idle); find_product_and_quote skips the
+  routing model (`route_hint="product"`, after all rule checks); embeddings only when there is no exact or
+  spelling-tolerant match, and repeated query words are cached; mic chunks are 20 ms; playback lead is 10 ms.
+- "Checking…" is shown on screen (not spoken) when a tool takes over 1 s: tools stay BLOCKING, so a spoken filler
+  would need NON_BLOCKING tools and could break the read-back/booking order.
+- Reply order: `_quote_speech` says warehouse + quantity + delivered price first, then the product/pack, then
+  the other options and the question.
+- Noise: low start sensitivity + 300 ms prefix (short noises neither start a turn nor cut off a reply);
+  `voice_confirm.answer()` treats silence, "hmm", a lone "ha"/"ji", a question or a long sentence as unclear.
+  Two product misses in a row -> the 3 closest catalog names are read out (local string match). Screen: mic
+  meter, "Too noisy, move the mic closer".
+- Reconnect: the browser retries twice with `?resume=1`; the server resumes the live session from a handle kept
+  per sign-in session. The booking gate starts fresh, so a booking needs a new read-back and yes; the request
+  key stops a repeated yes from making a second order.
+
+## Multi-warehouse pilot readiness (2026-12-06, migration 022, backup `backups/inventory_pre022_20261205T220920Z.bak`)
+- Routing: chat and live call share one path (ChatService.handle -> Supervisor -> Resolver -> Procurement/Policy).
+  The voice `route_hint` only skips the routing model. Home first; else other allowed warehouses; split
+  (`usp_split_goods`, home then nearest) only when no single allowed warehouse has it all; `usp_order_place`
+  reserves every part or none.
+- Split approval rules (unchanged, now shown on every screen): each supplying warehouse approves its own part;
+  ready for delivery only when all approve; one rejection closes the whole order and releases every part's stock;
+  no decision before `order_hold_hours` -> expired, all released; dispatch only after all approve; officer cancel
+  refused once any part is dispatched.
+- Fixed: lapsed holds were released only when an order screen ran `usp_order_expire_due_internal`, so quotes,
+  splits and transfer checks could see stock as held. `transfer_job.HoldReleaseJob` runs `app.usp_order_expire_due`
+  every 60 s (off with TRANSFER_JOB=off).
+- Screens: officer order parts and manager part show one delivered total per warehouse (goods + that warehouse's
+  delivery); manager sees only its part plus the split rules; reject on a split warns it cancels all parts;
+  head office Orders has "Split: N parts" (`app.usp_head_office_order_parts`).
+- 022 tables: `voice_call` (officer, home warehouse, language, start/end, end_reason, reconnects, review_result,
+  review_noise), `voice_call_turn` (reply_ms = end of speech -> first audio played; sent_ms; tool_ms; basis),
+  `voice_call_product` (from the quote card's SKU), `voice_call_order` (booked by spoken yes). No audio or transcript.
+  Writes via `app.usp_voice_call_*` from `app/voice_record.py` (errors never affect the call); a reconnect
+  continues the same call row.
+- Head office "Pilot" (`components/Pilot.tsx`, `/api/head-office/pilot`, `/pilot.csv`, `/calls/{id}/review`):
+  `app.usp_pilot_report` over IST dates, real officers and orders only (`is_test = 0`); NULL -> "no data".
+  Accuracy = "X of Y reviewed calls", quiet and noisy, only from head office reviews.
+- Split test products for GJ-Dahod (checked read-only 2026-12-06 with usp_split_goods; stock changes):
+  Head & Shoulder 2/- box of 960 x 12 (Dahod 6 + Mahisagar 6); Chik Shampoo 1/- box of 960 x 100 (Dahod 50 +
+  Mahisagar 50); Patanjali kesh kanti box of 960 x 17 (Dahod 7 + Panchmahal-Godhra 10).
+
+## Home-first plan, short speech (2026-12-06, migration 023, backup `backups/inventory_pre023_20261206T050501Z.bak`)
+- **One plan per quote** (`agents/procurement.py`): home covers it -> home only (no comparison options); home has some or
+  none -> all of home's sellable stock, then the nearest allowed warehouse(s) (`app.usp_split_goods`, unchanged), even if
+  one other warehouse could fill everything. Status `split_plan`; booked all parts or none (`book split`, or just `book`).
+  Short in the allowed area -> where the stock is + "Quote the N available". Quote/delivery rules and rates unchanged.
+- **023** only widens `app.usp_order_place`: a split can be booked from a `quoted` quote; one supplying warehouse is stored
+  as `order_type 'single'`. Everything else is the 020 text (expiry, price, floor, lot locks, request_key, one order per quote).
+- **Live call speech** (`voice_tools.speech`): who supplies it, ONE total, ONE yes/no question; no distances, per-warehouse
+  prices, option lists or delivery math (those are in `facts` for when the officer asks, and on screen). The read-back says
+  product, pack, quantity, total once. `prepare_booking` needs no arguments for the plan.
+- **Screens:** quote card shows home first, each part with quantity, price, distance, total, and the note that one rejection
+  cancels the whole order. Manager page polls every 5 s; officer My Orders now polls every 10 s.
+- Old tests in `tests/test_agents.py` / `tests/test_chat_text.py` that assume "home plus another option" (6 in test_agents)
+  encode the replaced rule and fail now; not rewritten (asked not to write tests).
+
+## Live call: language, vocabulary, stock-aware product choices (2026-12-06; no database change)
+- **Language:** auto = the language of the officer's LAST sentence (en/hi/te/gu, Hinglish = Hindi), switching when they
+  switch; brand and product names stay Latin. In auto, `main.py` sends no single `language_code` even if
+  `LIVE_LANGUAGE_CODE` is set (google-genai 3.7.0: `SpeechConfig.language_code` forces one output language;
+  `AudioTranscriptionConfig.language_codes` left unset = automatic detection). A chosen language still uses its code.
+- **Prompt** (`voice_tools.SYSTEM_INSTRUCTION`): unit words (box/peti/dabba, bag/bori/thaila, piece/pcs/nag/packet),
+  numbers in Hindi/Telugu/Gujarati (passed as digits), "rupaye wala", brand-only searches, ONE short question, no numbered
+  lists, always a next step. `text.NUMBER_WORDS` gained a few Telugu/Gujarati words.
+- **Stock in the allowed area** (`app/stock_area.py`, read-only `usp_planning_inputs`, cached 30 s, same area rule as
+  `usp_split_goods`: home + enabled states within max_delivery_km): the Product Resolver offers only products with sellable
+  stock there, in stock first, each with a stock label on screen. A matched product with none: one line (finished in all
+  warehouses, or only outside the area with the state/region, never a price) + up to 3 similar in-stock products (same
+  brand or type, same pack). Packs shown are those in the area, with the area's quantity. If the data can't be read the
+  filter is skipped (fail open); quotes and bookings still re-check stock in SQL.
+- **"Where is it / how much":** voice tool `stock_info` (code answer: area limits in one sentence, region, quantity).
