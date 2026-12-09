@@ -7,7 +7,7 @@ https://github.com/itintern-netizen/Hesa_Inventory_Assistant/blob/module/deploy/
 
 ---
 
-A voice assistant that lets field officers find stock across warehouses and place an order by talking, in their own language.
+A voice assistant that lets field officers find stock across warehouses and place an order by talking, in their own languages.
 
 ## Problem
 
